@@ -1,0 +1,1217 @@
+import SwiftUI
+import Foundation
+import UniformTypeIdentifiers
+
+// MARK: - 数据模型
+struct Account: Identifiable, Equatable {
+    let email: String
+    let type: String
+    let secret: String
+    var profileId: String
+    var lastUsed: Int
+    var name: String
+    var id: String { email }
+}
+
+struct QuotaInfo: Codable, Equatable {
+    var plan: String = ""
+    var text: String = ""
+    var percent: Int?
+    var detail: String = ""
+    var extra: String = ""
+    var status: String = ""
+    var ts: Int = 0
+}
+
+struct EgoProfile: Identifiable {
+    let id: String
+    let name: String
+}
+
+// MARK: - 后端桥接（Process 调 python3 backend.py）
+class Backend {
+    static let shared = Backend()
+
+    private var appRoot: URL {
+        let exe = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        var dir = exe.deletingLastPathComponent()
+        if dir.lastPathComponent == "MacOS" {
+            dir = dir.deletingLastPathComponent().deletingLastPathComponent()
+        }
+        return dir
+    }
+    private var dataDir: URL { AppPaths.dataDir }
+    private var script: String {
+        appRoot.appendingPathComponent("Contents/Resources/backend.py").path
+    }
+
+    func call(_ command: String, _ args: [String: Any] = [:],
+              completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let jsonData = try JSONSerialization.data(withJSONObject: args, options: [])
+                let jsonStr = String(data: jsonData, encoding: .utf8) ?? "{}"
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                task.arguments = [self.script, command, jsonStr]
+                var env = ProcessInfo.processInfo.environment
+                env["MUSE_DATA_DIR"] = self.dataDir.path
+                env["PYTHONUNBUFFERED"] = "1"
+                task.environment = env
+                let outPipe = Pipe()
+                task.standardOutput = outPipe
+                task.standardError = outPipe
+                try task.run()
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                let obj = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] ?? [:]
+                DispatchQueue.main.async { completion(.success(obj)) }
+            } catch {
+                DispatchQueue.main.async { completion(.failure(error)) }
+            }
+        }
+    }
+}
+
+// MARK: - 视图模型
+class VM: ObservableObject {
+    @Published var accounts: [Account] = []
+    @Published var keepAlive: Int = 1
+    @Published var quotas: [String: QuotaInfo] = [:]
+    @Published var selected: String?
+    @Published var activeSessionKey: String?
+    @Published var urlText: String = ""
+    @Published var importText = ""
+    @Published var status = "就绪"
+    @Published var busy = false
+    @Published var cookieRevision = 0
+    @Published var egoProfiles: [EgoProfile] = []
+    @Published var selectedProfileIds: Set<String> = []
+    private var didLoadEgoProfiles = false
+    var autoExportPath: String?
+
+    var activeCount: Int { BrowserPool.shared.sessions.count }
+    var currentEmail: String {
+        accounts.first(where: { $0.email == selected })?.email ?? accounts.first?.email ?? "无"
+    }
+    var selectedAccount: Account? {
+        accounts.first(where: { $0.email == selected })
+    }
+    var canInjectEgo: Bool {
+        guard let a = selectedAccount else { return false }
+        return a.type == "cookie" || a.type == "profile"
+    }
+
+    private func applyAccounts(_ list: [[String: Any]]) {
+        accounts = list.compactMap { d in
+            guard let email = d["email"] as? String,
+                  let type = d["type"] as? String,
+                  let secret = d["secret"] as? String else { return nil }
+            return Account(email: email, type: type, secret: secret,
+                           profileId: d["profileId"] as? String ?? "",
+                           lastUsed: d["lastUsed"] as? Int ?? 0,
+                           name: d["name"] as? String ?? "")
+        }
+    }
+
+    private func applyQuotas(_ dict: [String: Any]) {
+        var m: [String: QuotaInfo] = [:]
+        for (k, v) in dict {
+            guard let d = v as? [String: Any] else { continue }
+            m[k] = QuotaInfo(
+                plan: d["plan"] as? String ?? "",
+                text: d["text"] as? String ?? "",
+                percent: d["percent"] as? Int,
+                detail: d["detail"] as? String ?? "",
+                extra: d["extra"] as? String ?? "",
+                status: d["status"] as? String ?? "",
+                ts: d["ts"] as? Int ?? 0)
+        }
+        quotas = m
+    }
+
+    private func handle(_ res: Result<[String: Any], Error>, okMsg: (([String: Any]) -> String)?) {
+        busy = false
+        switch res {
+        case .success(let obj):
+            if let list = obj["accounts"] as? [[String: Any]] {
+                applyAccounts(list)
+                if selected == nil || !accounts.contains(where: { $0.email == selected }) {
+                    selected = accounts.first?.email
+                }
+            }
+            if let cfg = obj["config"] as? [String: Any] { keepAlive = cfg["KeepAlive"] as? Int ?? keepAlive }
+            if let q = obj["quotas"] as? [String: Any] { applyQuotas(q) }
+            let ok = obj["ok"] as? Bool ?? false
+            status = ok ? (okMsg?(obj) ?? "完成") : ("失败: " + (obj["error"] as? String ?? "未知错误"))
+        case .failure(let e):
+            status = "调用失败: \(e.localizedDescription)"
+        }
+    }
+
+    func refresh() {
+        Backend.shared.call("load") { [weak self] in self?.handle($0, okMsg: { _ in "已刷新" }) }
+    }
+
+    func refreshQuotas() {
+        Backend.shared.call("refresh_quotas") { [weak self] res in
+            guard let self = self else { return }
+            if case .success(let obj) = res {
+                self.applyQuotas(obj["quotas"] as? [String: Any] ?? [:])
+                self.status = "额度已刷新（\(obj["updated"] as? Int ?? 0) 个账号）"
+            }
+        }
+    }
+
+    func refreshQuota(email: String) {
+        busy = true
+        status = "正在获取额度: \(email)..."
+        Backend.shared.call("quota", ["email": email]) { [weak self] res in
+            guard let self = self else { return }
+            self.handle(res, okMsg: { obj in
+                let q = (obj["quota"] as? [String: Any])
+                return q?["ok"] as? Bool == true ? "额度已刷新" : "额度获取失败: \(q?["error"] as? String ?? "未知错误")"
+            })
+        }
+    }
+
+    func syncQuotaSilently(email: String) {
+        Backend.shared.call("quota", ["email": email]) { [weak self] res in
+            guard let self = self else { return }
+            if case .success(let obj) = res, let q = obj["quotas"] as? [String: Any] {
+                self.applyQuotas(q)
+            }
+        }
+    }
+
+    func moveAccounts(from source: IndexSet, to destination: Int) {
+        accounts.move(fromOffsets: source, toOffset: destination)
+        Backend.shared.call("reorder", ["emails": accounts.map { $0.email }]) { [weak self] res in
+            self?.handle(res, okMsg: { _ in "账号顺序已保存" })
+        }
+    }
+
+    func moveAccount(draggedEmail: String, before targetEmail: String) {
+        guard let from = accounts.firstIndex(where: { $0.email == draggedEmail }),
+              let to = accounts.firstIndex(where: { $0.email == targetEmail }),
+              from != to else { return }
+        let item = accounts.remove(at: from)
+        accounts.insert(item, at: to)
+        Backend.shared.call("reorder", ["emails": accounts.map { $0.email }]) { [weak self] res in
+            self?.handle(res, okMsg: { _ in "账号顺序已保存" })
+        }
+    }
+
+    func importPaths(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        busy = true; status = "导入 \(paths.count) 个文件..."
+        Backend.shared.call("import", ["lines": paths]) { [weak self] res in
+            self?.handle(res, okMsg: { obj in
+                "导入完成：新增 \(obj["added"] as? Int ?? 0) 个账号"
+            })
+        }
+    }
+
+    func importTextLines() {
+        let lines = importText.split(separator: "\n").map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !lines.isEmpty else { status = "导入框为空"; return }
+        importPaths(lines)
+        if !busy { importText = "" }
+    }
+
+    func deleteSelected() {
+        guard let email = selected, !busy else { return }
+        busy = true; status = "删除中..."
+        BrowserPool.shared.release(email)
+        if activeSessionKey == email { activeSessionKey = nil }
+        Backend.shared.call("delete", ["email": email]) { [weak self] res in
+            self?.handle(res, okMsg: { _ in "已删除 \(email)" })
+        }
+    }
+
+    func closeAll() {
+        guard !busy else { return }
+        busy = true; status = "释放全部实例..."
+        BrowserPool.shared.releaseAll()
+        activeSessionKey = nil
+        Backend.shared.call("close_all") { [weak self] res in
+            self?.handle(res, okMsg: { _ in "已释放全部实例" })
+        }
+    }
+
+    func openInternal() {
+        guard let email = selected, !busy else { return }
+        guard let acc = accounts.first(where: { $0.email == email }) else { return }
+        if acc.type == "blank" {
+            activeSessionKey = email
+            urlText = ""
+            if poolSessionMissing(email) {
+                _ = BrowserPool.shared.openBlank(named: email)
+                status = "已打开空白隔离页: \(email)"
+            } else {
+                status = "已切换到空白隔离页: \(email)"
+            }
+            return
+        }
+        guard acc.type == "cookie" else {
+            status = "\(email) 无 cookie 文件，请先从 ego 同步导出"
+            return
+        }
+        busy = true
+        activeSessionKey = email
+        urlText = ""
+        status = "正在打开持久化隔离页: \(email)..."
+        let runtimePath = AppPaths.ensureRuntimeCookie(email: email, sourcePath: acc.secret)
+        BrowserPool.shared.open(
+            email: email, cookiePath: runtimePath ?? acc.secret,
+            onDone: { [weak self] ok in
+                guard let self = self else { return }
+                self.busy = false
+                self.status = ok ? "已打开 \(email) · muse.ai 已登录" : "已打开 \(email) · 未检测到登录态"
+                self.activeSessionKey = email
+                if ok { self.syncQuotaSilently(email: email) }
+                Backend.shared.call("touch", ["email": email]) { [weak self] res in
+                    guard let self = self else { return }
+                    if case .success(let obj) = res,
+                       let active = obj["active"] as? [String] {
+                        let kept = Set(active)
+                        for key in BrowserPool.shared.sessions.keys where !kept.contains(key) {
+                            BrowserPool.shared.release(key)
+                        }
+                    }
+                    self.handle(res, okMsg: { _ in self.status })
+                }
+                if let path = self.autoExportPath {
+                    BrowserPool.shared.session(for: email)?.exportCookies { cookies in
+                        let text = IsolatedCookie.serialize(cookies)
+                        try? text.write(toFile: path, atomically: true, encoding: .utf8)
+                        self.status = "已导出 \(cookies.count) 条 cookie 到 \(path)"
+                        BrowserSession.log("auto-export \(email) -> \(path) (\(cookies.count))")
+                    }
+                }
+            },
+            onError: { [weak self] err in
+                guard let self = self else { return }
+                self.busy = false
+                self.status = "打开失败: \(err)"
+            }
+        )
+    }
+
+    func openInEgo() {
+        guard let email = selected, !busy else { return }
+        busy = true
+        status = "正在将当前 Cookie 注入 ego 并打开 muse.ai: \(email)..."
+        Backend.shared.call("open", ["email": email]) { [weak self] res in
+            self?.handle(res, okMsg: { obj in
+                let ok = obj["loginOk"] as? Bool ?? false
+                return ok ? "当前 Cookie 已注入 ego · muse.ai 已登录" : "当前 Cookie 已注入 ego · 未检测到登录态"
+            })
+        }
+    }
+
+    func refreshCookie() {
+        guard let email = selected, !busy else { return }
+        guard let acc = accounts.first(where: { $0.email == email }), acc.type == "cookie" else {
+            status = "该账号无 cookie 文件，请先从 ego 同步导出"
+            return
+        }
+        if let s = BrowserPool.shared.session(for: email) {
+            busy = true
+            status = "正在刷新 Cookie: \(email)..."
+            s.loadMuse()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self = self else { return }
+                self.busy = false
+                self.cookieRevision += 1
+                self.status = "Cookie 已刷新"
+            }
+        } else {
+            openInternal()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.cookieRevision += 1
+            }
+        }
+    }
+
+    func openBlank() {
+        guard !busy else { return }
+        busy = true
+        status = "正在新建空白隔离页..."
+        Backend.shared.call("add_blank") { [weak self] res in
+            guard let self = self else { return }
+            self.handle(res, okMsg: { obj in
+                let email = obj["email"] as? String ?? ""
+                if !email.isEmpty {
+                    self.selected = email
+                    self.activeSessionKey = email
+                    self.urlText = ""
+                    _ = BrowserPool.shared.openBlank(named: email)
+                }
+                return "已新建空白隔离页（已添加空账号）"
+            })
+        }
+    }
+
+    private func poolSessionMissing(_ key: String) -> Bool {
+        BrowserPool.shared.session(for: key) == nil
+    }
+
+    func loadEgoProfiles() {
+        Backend.shared.call("list_profiles") { [weak self] res in
+            guard let self = self else { return }
+            guard case .success(let obj) = res, let list = obj["profiles"] as? [[String: Any]] else {
+                self.status = "获取 ego profile 列表失败"
+                return
+            }
+            self.egoProfiles = list.compactMap { d in
+                guard let id = d["id"] as? String, let name = d["name"] as? String else { return nil }
+                return EgoProfile(id: id, name: name)
+            }
+            let ids = Set(self.egoProfiles.map { $0.id })
+            if !self.didLoadEgoProfiles {
+                self.selectedProfileIds = ids
+                self.didLoadEgoProfiles = true
+            } else {
+                self.selectedProfileIds = self.selectedProfileIds.intersection(ids)
+            }
+        }
+    }
+
+    func syncSelectedProfiles() {
+        let ids = Array(selectedProfileIds)
+        guard !ids.isEmpty, !busy else { return }
+        busy = true
+        status = "正在同步 \(ids.count) 个 ego profile..."
+        Backend.shared.call("sync", ["profileIds": ids]) { [weak self] res in
+            self?.handle(res, okMsg: { obj in
+                let added = obj["added"] as? Int ?? 0
+                let updated = obj["updated"] as? Int ?? 0
+                let ps = obj["profiles"] as? [[String: Any]] ?? []
+                let okCount = ps.filter { $0["loginOk"] as? Bool == true }.count
+                return "已同步 \(okCount)/\(ps.count) 个登录态：新增 \(added) / 更新 \(updated)"
+            })
+        }
+    }
+
+    func renameSelected(_ name: String) {
+        guard let email = selected, !busy else { return }
+        Backend.shared.call("rename", ["email": email, "name": name]) { [weak self] res in
+            self?.handle(res, okMsg: { _ in name.isEmpty ? "已清除备注名" : "已改名为 \(name)" })
+        }
+    }
+
+    func setKeepAlive(_ v: Int) {
+        let val = max(0, min(50, v))
+        keepAlive = val
+        Backend.shared.call("set_ka", ["keepAlive": val]) { [weak self] res in
+            self?.handle(res, okMsg: { _ in "保活上限已更新" })
+        }
+    }
+
+    func daysText(_ t: Int) -> String {
+        guard t > 0 else { return "未测" }
+        let d = Double(Int(Date().timeIntervalSince1970) - t) / 86400.0
+        return String(format: "%.1f天", d)
+    }
+}
+
+// MARK: - 精致化视觉模组（参考叠号器）
+extension View {
+    func glassPanel(corner: CGFloat = 16) -> some View {
+        self.background(
+            RoundedRectangle(cornerRadius: corner)
+                .fill(Color.white.opacity(0.78))
+                .overlay(
+                    RoundedRectangle(cornerRadius: corner)
+                        .stroke(Color.white.opacity(0.95), lineWidth: 0.8)
+                )
+                .shadow(color: Color(red: 0.34, green: 0.36, blue: 0.62).opacity(0.08),
+                        radius: 12, x: 0, y: 4)
+        )
+    }
+
+    func pillButton(primary: Bool = false) -> some View {
+        self.font(.system(size: 10.5, weight: primary ? .semibold : .medium))
+            .padding(.horizontal, 8)
+            .frame(minHeight: 23)
+            .contentShape(RoundedRectangle(cornerRadius: 5))
+            .modifier(LightTextButton(primary: primary, destructive: false))
+    }
+
+    func destructiveButton() -> some View {
+        self.font(.system(size: 10.5, weight: .medium))
+            .padding(.horizontal, 8)
+            .frame(minHeight: 23)
+            .contentShape(RoundedRectangle(cornerRadius: 5))
+            .modifier(LightTextButton(primary: false, destructive: true))
+    }
+
+    func softIconButton() -> some View {
+        self.font(.system(size: 12, weight: .regular))
+            .foregroundColor(.secondary)
+            .frame(width: 24, height: 24)
+            .background(Color.clear, in: Circle())
+    }
+
+    func softField() -> some View {
+        self.textFieldStyle(.plain)
+            .font(.system(size: 11))
+            .padding(.horizontal, 8)
+            .frame(minHeight: 26)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.92)))
+            .overlay(RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.gray.opacity(0.16), lineWidth: 0.8))
+    }
+}
+
+// 无边框文字按钮：静态透明，仅悬停时浅底反馈
+struct LightTextButton: ViewModifier {
+    let primary: Bool
+    let destructive: Bool
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(hovered ? (destructive ? Color.red.opacity(0.10)
+                                     : (primary ? Color.blue.opacity(0.10) : Color.gray.opacity(0.10)))
+                                  : Color.clear)
+            )
+            .foregroundColor(destructive ? Color(red: 0.82, green: 0.22, blue: 0.18)
+                             : (primary ? Color(red: 0.00, green: 0.42, blue: 0.88) : .primary.opacity(0.78)))
+            .onHover { hovered = $0 }
+            .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 账号卡片
+struct AccountCard: View {
+    let acc: Account
+    let selected: Bool
+    let isOpen: Bool
+    let quota: QuotaInfo?
+    let onSelect: () -> Void
+    let onOpen: () -> Void
+    @State private var lastTap: Date = .distantPast
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(selected ? Color.blue.opacity(0.06) : Color.white.opacity(0.72))
+            if selected {
+                Capsule().fill(Color(red: 0.00, green: 0.51, blue: 0.98))
+                    .frame(width: 2.5, height: 26)
+                    .padding(.leading, 6)
+            }
+            HStack(alignment: .center, spacing: 7) {
+                Circle().fill(isOpen
+                    ? Color(red: 0.12, green: 0.78, blue: 0.45)
+                    : Color.gray.opacity(0.32))
+                    .frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(acc.name.isEmpty ? acc.email : acc.name)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(selected ? .blue : .primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if !acc.name.isEmpty {
+                            Text(acc.email)
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 115, alignment: .leading)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Text(isOpen ? "已开 · 内置页" : "未开")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(isOpen ? .blue.opacity(0.8) : .secondary)
+                        if let q = quota, !q.text.isEmpty {
+                            Text(q.text)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundColor(quotaColor)
+                                .lineLimit(1)
+                                .frame(maxWidth: 92, alignment: .trailing)
+                        }
+                    }
+                }
+                Spacer(minLength: 2)
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 10)
+        }
+        .frame(height: 46)
+        .overlay(RoundedRectangle(cornerRadius: 10)
+            .stroke(selected ? Color.blue.opacity(0.35) : Color.gray.opacity(0.14), lineWidth: 0.8))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            let now = Date()
+            if now.timeIntervalSince(lastTap) < 0.5 {
+                lastTap = .distantPast
+                onOpen()
+            } else {
+                lastTap = now
+                onSelect()
+            }
+        }
+    }
+
+    private var quotaColor: Color {
+        guard let q = quota else { return .secondary }
+        if let p = q.percent {
+            if p <= 10 { return Color(red: 0.85, green: 0.28, blue: 0.22) }
+            if p <= 30 { return Color(red: 0.85, green: 0.52, blue: 0.10) }
+        }
+        return Color(red: 0.00, green: 0.42, blue: 0.88)
+    }
+
+}
+
+// MARK: - 主界面
+struct AccountDropDelegate: DropDelegate {
+    let targetEmail: String
+    let onDrop: (String) -> Void
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let item = info.itemProviders(for: [.utf8PlainText]).first else { return false }
+        item.loadObject(ofClass: NSString.self) { obj, _ in
+            guard let dragged = obj as? String, dragged != targetEmail else { return }
+            DispatchQueue.main.async { onDrop(dragged) }
+        }
+        return true
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var vm = VM()
+    @StateObject private var pool = BrowserPool.shared
+    @State private var showImporter = false
+    @State private var showProfilePicker = false
+    @State private var sidebarVisible = true
+    @State private var hadSessions = false
+    @State private var nameDraft = ""
+    @State private var deleteTarget: Account?
+    @State private var searchText = ""
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 22, height: 22)
+                        .cornerRadius(5)
+                    Text("上号器 2.0")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("\(vm.accounts.count) 个账号 · \(vm.activeCount) 个已开")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.06), in: Capsule())
+                }
+                Spacer()
+                if vm.busy { ProgressView().scaleEffect(0.55) }
+                Text(vm.status)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 260, alignment: .trailing)
+                Button {
+                    withAnimation { sidebarVisible.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.right")
+                        .softIconButton()
+                        .foregroundColor(sidebarVisible
+                            ? Color(red: 0.00, green: 0.51, blue: 0.98) : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("显示/隐藏右侧边栏")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .glassPanel(corner: 14)
+
+            HStack(spacing: 10) {
+                leftPanel.frame(width: 272)
+                centerPanel.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if sidebarVisible {
+                    sidebarPanel.frame(width: 224)
+                }
+            }
+        }
+        .padding(12)
+        .frame(minWidth: 1040, minHeight: 680)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.965, green: 0.968, blue: 1.0),
+                         Color(red: 0.925, green: 0.936, blue: 1.0)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+        )
+        .onAppear {
+            vm.refresh()
+            if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--export-to=") }) {
+                vm.autoExportPath = String(arg.dropFirst("--export-to=".count))
+            }
+            DispatchQueue.main.async {
+                if let w = NSApp.windows.first {
+                    w.setContentSize(NSSize(width: 1200, height: 740))
+                    w.titleVisibility = .hidden
+                    w.titlebarAppearsTransparent = true
+                    w.center()
+                }
+            }
+        }
+        .onReceive(pool.$sessions) { sessions in
+            let has = !sessions.isEmpty
+            if has != hadSessions {
+                hadSessions = has
+                withAnimation { sidebarVisible = !has }
+            }
+        }
+        .onChange(of: vm.selected) { _ in
+            nameDraft = vm.selectedAccount?.name ?? ""
+        }
+        .onChange(of: vm.accounts) { _ in
+            if let acc = vm.selectedAccount, nameDraft != acc.name {
+                nameDraft = acc.name
+            }
+        }
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [UTType.plainText],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                vm.importPaths(urls.map { $0.path })
+            case .failure(let e):
+                vm.status = "选择失败: \(e.localizedDescription)"
+            }
+        }
+        .sheet(isPresented: $showProfilePicker) {
+            ProfilePickerView(vm: vm)
+        }
+        .alert("确认删除账号", isPresented: Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil } }
+        )) {
+            Button("删除", role: .destructive) {
+                if let t = deleteTarget {
+                    vm.selected = t.email
+                    vm.deleteSelected()
+                }
+                deleteTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        } message: {
+            Text("确定删除「\(deleteTarget?.name.isEmpty == false ? deleteTarget!.name : (deleteTarget?.email ?? ""))」吗？将移除账号记录并释放对应隔离实例。")
+        }
+    }
+
+    private var leftPanel: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("账号").font(.system(size: 12, weight: .semibold))
+                Text("\(vm.accounts.count)")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.06), in: Capsule())
+                Spacer()
+                Button {
+                    vm.refresh()
+                } label: {
+                    Image(systemName: "arrow.clockwise").softIconButton()
+                }
+                .buttonStyle(.plain)
+                .help("刷新账号状态")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                TextField("搜索账号", text: $searchText)
+                    .softField()
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 7)
+
+            HStack(spacing: 4) {
+                Text("保活").font(.system(size: 10)).foregroundColor(.secondary).fixedSize()
+                Button("−") { vm.setKeepAlive(vm.keepAlive - 1) }
+                    .pillButton().fixedSize()
+                let kaFormatter: NumberFormatter = {
+                    let f = NumberFormatter()
+                    f.numberStyle = .none
+                    f.minimum = NSNumber(value: 0)
+                    f.maximum = NSNumber(value: 50)
+                    return f
+                }()
+                TextField("", value: Binding(
+                    get: { vm.keepAlive },
+                    set: { vm.setKeepAlive($0) }
+                ), formatter: kaFormatter)
+                    .multilineTextAlignment(.center)
+                    .frame(width: 26)
+                    .softField()
+                Button("+") { vm.setKeepAlive(vm.keepAlive + 1) }
+                    .pillButton().fixedSize()
+                Text("· 存活 \(vm.activeCount)")
+                    .font(.system(size: 10)).foregroundColor(.secondary).fixedSize()
+                Spacer(minLength: 2)
+                Button("导入 txt") { showImporter = true }
+                    .pillButton(primary: true)
+                    .fixedSize()
+                    .disabled(vm.busy)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+
+            ScrollView {
+                LazyVStack(spacing: 5) {
+                    ForEach(vm.accounts.filter { acc in
+                        searchText.isEmpty
+                            || acc.name.localizedCaseInsensitiveContains(searchText)
+                            || acc.email.localizedCaseInsensitiveContains(searchText)
+                    }) { acc in
+                        let selectAccount = {
+                            vm.selected = acc.email
+                            vm.activeSessionKey = pool.session(for: acc.email) != nil ? acc.email : nil
+                            if vm.activeSessionKey == nil {
+                                withAnimation { sidebarVisible = true }
+                            }
+                        }
+                        AccountCard(
+                            acc: acc,
+                            selected: vm.selected == acc.email,
+                            isOpen: pool.session(for: acc.email) != nil,
+                            quota: vm.quotas[acc.email],
+                            onSelect: selectAccount,
+                            onOpen: {
+                                vm.selected = acc.email
+                                vm.openInternal()
+                            }
+                        )
+                        .onDrag { NSItemProvider(object: acc.email as NSString) }
+                        .onDrop(of: [.utf8PlainText], delegate: AccountDropDelegate(targetEmail: acc.email) { dragged in
+                            vm.moveAccount(draggedEmail: dragged, before: acc.email)
+                        })
+                        .contextMenu {
+                            Button(acc.type == "blank" ? "打开空白隔离页" : "打开内置页") {
+                                selectAccount()
+                                vm.openInternal()
+                            }
+                            if acc.type == "cookie" {
+                                if vm.canInjectEgo {
+                                    Button("当前 Cookie 注入 ego") {
+                                        selectAccount()
+                                        vm.openInEgo()
+                                    }
+                                }
+                                Divider()
+                                Button("刷 Cookie") {
+                                    selectAccount()
+                                    vm.refreshCookie()
+                                }
+                                Button("刷额度") {
+                                    vm.refreshQuota(email: acc.email)
+                                }
+                                Button("导出 Cookie 文件") {
+                                    exportCookieFile(email: acc.email, session: pool.session(for: acc.email))
+                                }
+                            }
+                            Divider()
+                            Button("修改备注名") {
+                                selectAccount()
+                                withAnimation { sidebarVisible = true }
+                            }
+                            Button("删除账号", role: .destructive) {
+                                deleteTarget = acc
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+            .frame(maxHeight: .infinity)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    TextField("或粘贴 cookie 路径", text: $vm.importText)
+                        .softField()
+                    Button("导入") { vm.importTextLines() }
+                        .pillButton()
+                        .disabled(vm.busy)
+                }
+                HStack(spacing: 6) {
+                    Button("内部打开") { vm.openInternal() }
+                        .pillButton(primary: true)
+                        .disabled(vm.selected == nil || vm.busy)
+                    Button("当前Cookie注入ego") { vm.openInEgo() }
+                        .pillButton()
+                        .disabled(!vm.canInjectEgo || vm.busy)
+                }
+                HStack(spacing: 6) {
+                    Button("空白隔离页") { vm.openBlank() }
+                        .pillButton()
+                    Button("释放全部实例") { vm.closeAll() }
+                        .pillButton()
+                        .disabled(vm.busy)
+                }
+                Button("从 ego 同步已登录账号") {
+                    vm.loadEgoProfiles()
+                    showProfilePicker = true
+                }
+                .pillButton()
+                .disabled(vm.busy)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+        }
+        .glassPanel()
+    }
+
+    private var centerPanel: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                if let key = vm.activeSessionKey,
+                   let s = pool.session(for: key) {
+                    Circle().fill(Color(red: 0.12, green: 0.78, blue: 0.45))
+                        .frame(width: 6, height: 6)
+                    Text(key.hasPrefix("__blank_") ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key))
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    Text("独立持久化").font(.system(size: 9.5))
+                        .padding(.horizontal, 7).padding(.vertical, 2.5)
+                        .background(Color.blue.opacity(0.06), in: Capsule())
+                        .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                    TextField("输入网址后回车", text: $vm.urlText, onCommit: {
+                        s.navigate(vm.urlText)
+                    })
+                        .softField()
+                        .frame(maxWidth: 280)
+                    Spacer(minLength: 4)
+                    if !s.isBlank {
+                        Button("导出 Cookie") { exportCookieFile(email: key, session: s) }
+                            .pillButton()
+                    }
+                    Button {
+                        if s.isBlank { s.navigate(vm.urlText) } else { s.loadMuse() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise").softIconButton()
+                    }
+                    .buttonStyle(.plain)
+                    .help("刷新网页")
+                    Button("释放此页") { pool.release(key); vm.activeSessionKey = nil }
+                        .pillButton()
+                } else {
+                    Circle().fill(Color.gray.opacity(0.35)).frame(width: 6, height: 6)
+                    Text("未打开内部页").font(.system(size: 12, weight: .medium))
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+            .overlay(
+                Rectangle().fill(Color.gray.opacity(0.10)).frame(height: 0.8),
+                alignment: .bottom
+            )
+            if let key = vm.activeSessionKey, let s = pool.session(for: key) {
+                AnyView(IsolatedBrowserView(session: s))
+                    .id(key)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98).opacity(0.55))
+                    if let acc = vm.selectedAccount {
+                        Text(acc.type == "blank" ? "空白隔离页 · 未打开" : "\(acc.name.isEmpty ? acc.email : acc.name) · 未打开内部页")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                        Button(acc.type == "blank" ? "打开空白隔离页" : "打开内置页") { vm.openInternal() }
+                            .pillButton(primary: true)
+                    } else {
+                        Text("点左侧「内部打开」或「空白隔离页」")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                        Button("新建空白隔离页") { vm.openBlank() }
+                            .pillButton()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .glassPanel()
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var sidebarPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("账号信息").font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            if let acc = vm.selectedAccount {
+                VStack(alignment: .leading, spacing: 12) {
+                    let runtimePath = runtimeCookiePath(for: acc)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("备注名").font(.system(size: 10)).foregroundColor(.secondary)
+                        HStack(spacing: 5) {
+                            TextField("输入名字", text: $nameDraft, onCommit: { vm.renameSelected(nameDraft) })
+                                .softField()
+                            Button("保存") { vm.renameSelected(nameDraft) }
+                                .pillButton(primary: true)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("邮箱").font(.system(size: 10)).foregroundColor(.secondary)
+                        Text(acc.type == "blank" ? "空白页（无邮箱）" : acc.email)
+                            .font(.system(size: 11)).textSelection(.enabled)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text("额度").font(.system(size: 10)).foregroundColor(.secondary)
+                            if let q = vm.quotas[acc.email], !q.plan.isEmpty {
+                                Text(q.plan).font(.system(size: 9.5)).foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 2)
+                            if acc.type == "cookie" {
+                                Button("刷额度") { vm.refreshQuota(email: acc.email) }
+                                    .pillButton().fixedSize()
+                            }
+                        }
+                        if let q = vm.quotas[acc.email] {
+                            Text(q.text.isEmpty ? "未获取" : q.text)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(quotaColor(q))
+                            if let p = q.percent {
+                                Text("剩余额度 \(p)%")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(quotaColor(q))
+                            }
+                            if !q.detail.isEmpty {
+                                Text(q.detail).font(.system(size: 9.5)).foregroundColor(.secondary)
+                            }
+                            if !q.extra.isEmpty {
+                                Text("额外额度：\(q.extra)")
+                                    .font(.system(size: 9.5)).foregroundColor(.secondary)
+                                    .lineLimit(2)
+                            }
+                        } else {
+                            Text(acc.type == "cookie" ? "点「刷额度」获取" : "无 cookie，无额度")
+                                .font(.system(size: 10.5)).foregroundColor(.secondary)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text("Cookie 过期日期").font(.system(size: 10)).foregroundColor(.secondary)
+                            Spacer(minLength: 2)
+                            if acc.type == "cookie" {
+                                Button("刷 Cookie") { vm.refreshCookie() }
+                                    .pillButton().fixedSize()
+                            }
+                        }
+                        if acc.type == "cookie",
+                           let path = runtimePath ?? (acc.secret.isEmpty ? nil : acc.secret) {
+                            let cookies = IsolatedCookie.load(path: path)
+                            if let dev = IsolatedCookie.deviceExpiry(path: path) {
+                                Text(dateFormatter.string(from: dev.date))
+                                    .font(.system(size: 11))
+                                Text(remainingText(dev.date))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                                Text("设备凭证 \(dev.name)")
+                                    .font(.system(size: 9.5)).foregroundColor(.secondary)
+                            } else if let exp = IsolatedCookie.earliestExpiry(path: path) {
+                                Text(dateFormatter.string(from: exp))
+                                    .font(.system(size: 11))
+                                Text(remainingText(exp))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                                Text("最早到期的一条（共 \(cookies.count) 条）")
+                                    .font(.system(size: 9.5)).foregroundColor(.secondary)
+                            } else {
+                                Text("无有效 cookie（共 \(cookies.count) 条）")
+                                    .font(.system(size: 11)).foregroundColor(.secondary)
+                            }
+                        } else {
+                            Text("无 cookie 文件")
+                                .font(.system(size: 11)).foregroundColor(.secondary)
+                        }
+                    }
+                    .id(vm.cookieRevision)
+                    if acc.type == "cookie" {
+                        Button {
+                            exportCookieFile(email: acc.email, session: pool.session(for: acc.email))
+                        } label: {
+                            Text("导出 Cookie 文件").frame(maxWidth: .infinity)
+                        }
+                        .pillButton()
+                    }
+                    Button {
+                        deleteTarget = acc
+                    } label: {
+                        Text("删除账号").frame(maxWidth: .infinity)
+                    }
+                    .destructiveButton()
+                }
+                .padding(.horizontal, 12)
+            } else {
+                Text("未选择账号")
+                    .font(.system(size: 11)).foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+            }
+            Spacer()
+            Text("隔离数据独立保存，不碰 ego profile")
+                .font(.system(size: 9.5)).foregroundColor(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+        }
+        .glassPanel()
+    }
+
+    private var dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    private func remainingText(_ exp: Date) -> String {
+        let delta = Int(exp.timeIntervalSinceNow)
+        if delta <= 0 { return "已过期 \(abs(delta) / 86400) 天" }
+        let d = delta / 86400
+        let h = (delta % 86400) / 3600
+        if d > 0 { return "还有 \(d) 天 \(h) 小时过期" }
+        let m = (delta % 3600) / 60
+        return h > 0 ? "还有 \(h) 小时 \(m) 分过期" : "还有 \(max(m, 1)) 分过期"
+    }
+
+    private func quotaColor(_ q: QuotaInfo) -> Color {
+        if let p = q.percent {
+            if p <= 10 { return Color(red: 0.85, green: 0.28, blue: 0.22) }
+            if p <= 30 { return Color(red: 0.85, green: 0.52, blue: 0.10) }
+        }
+        return Color(red: 0.00, green: 0.42, blue: 0.88)
+    }
+
+    private func exportCookieFile(email: String, session: BrowserSession?) {
+        let doSave: ([IsolatedCookie]) -> Void = { cookies in
+            guard let win = NSApp.keyWindow ?? NSApp.windows.first else { return }
+            let panel = NSSavePanel()
+            panel.title = "导出 Cookie 文件"
+            let safe = email.map { ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") ? $0 : "_" }
+            panel.nameFieldStringValue = "\(safe).txt"
+            panel.allowedContentTypes = [.plainText]
+            panel.canCreateDirectories = true
+            panel.beginSheetModal(for: win) { resp in
+                guard resp == .OK, let url = panel.url else { return }
+                do {
+                    try IsolatedCookie.serialize(cookies).write(to: url, atomically: true, encoding: .utf8)
+                    self.vm.status = "已导出 \(cookies.count) 条 cookie 到 \(url.lastPathComponent)"
+                } catch {
+                    self.vm.status = "导出失败: \(error.localizedDescription)"
+                }
+            }
+        }
+        if let s = session {
+            s.exportCookies { doSave($0) }
+        } else if let acc = vm.accounts.first(where: { $0.email == email }),
+                  let path = runtimeCookiePath(for: acc) {
+            doSave(IsolatedCookie.load(path: path))
+        }
+    }
+
+    private func runtimeCookiePath(for acc: Account) -> String? {
+        guard acc.type == "cookie" else { return nil }
+        return AppPaths.ensureRuntimeCookie(email: acc.email, sourcePath: acc.secret)
+    }
+}
+
+struct ProfilePickerView: View {
+    @ObservedObject var vm: VM
+    @Environment(\.presentationMode) private var presentationMode
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Text("从 ego 同步已登录账号").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if !vm.egoProfiles.isEmpty {
+                    Button(vm.selectedProfileIds.count == vm.egoProfiles.count ? "取消全选" : "全选") {
+                        if vm.selectedProfileIds.count == vm.egoProfiles.count {
+                            vm.selectedProfileIds.removeAll()
+                        } else {
+                            vm.selectedProfileIds = Set(vm.egoProfiles.map { $0.id })
+                        }
+                    }
+                    .font(.system(size: 10))
+                    .buttonStyle(.plain)
+                    .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98))
+                }
+            }
+            if vm.egoProfiles.isEmpty {
+                Text("未获取到 profile").font(.system(size: 11)).foregroundColor(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 5) {
+                        ForEach(vm.egoProfiles) { p in
+                            let isSel = vm.selectedProfileIds.contains(p.id)
+                            Button {
+                                if isSel { vm.selectedProfileIds.remove(p.id) }
+                                else { vm.selectedProfileIds.insert(p.id) }
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: isSel ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(isSel
+                                            ? Color(red: 0.00, green: 0.51, blue: 0.98) : .gray)
+                                    Text(p.name).font(.system(size: 11)).lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(8)
+                                .background(RoundedRectangle(cornerRadius: 8)
+                                    .fill(isSel ? Color.blue.opacity(0.10) : Color.gray.opacity(0.06)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                Button("刷新列表") { vm.loadEgoProfiles() }.pillButton()
+                Spacer()
+                Button("取消") { presentationMode.wrappedValue.dismiss() }.pillButton()
+                Button("同步选中 (\(vm.selectedProfileIds.count))") {
+                    vm.syncSelectedProfiles()
+                    presentationMode.wrappedValue.dismiss()
+                }
+                .pillButton(primary: true)
+                .disabled(vm.selectedProfileIds.isEmpty || vm.busy)
+            }
+        }
+        .padding(14)
+        .frame(width: 340, height: 380)
+    }
+}
+
+@main
+struct ShanghaoqiApp: App {
+    var body: some Scene {
+        WindowGroup { ContentView() }
+    }
+}

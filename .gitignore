@@ -1,0 +1,26 @@
+# Local account data, cookies, caches, and runtime state (NEVER commit!)
+data/
+**/data/
+runtime_cookies/
+webdata/
+accounts.json
+config.json
+quotas.json
+quota_action.txt
+*.cookie
+*cookies*.txt
+
+# Built macOS app bundle (rebuild from src/ + assets/)
+*.app/
+*.app
+
+# macOS & Python artifacts
+.DS_Store
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+*.swp
+*.swo
+.vscode/
+.idea/
