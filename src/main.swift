@@ -247,7 +247,9 @@ class VM: ObservableObject {
             activeSessionKey = email
             urlText = ""
             if poolSessionMissing(email) {
-                _ = BrowserPool.shared.openBlank(named: email)
+                _ = BrowserPool.shared.openBlank(named: email, onStatus: { [weak self] msg in
+                    self?.status = msg
+                })
                 status = "已打开空白隔离页: \(email)"
             } else {
                 status = "已切换到空白隔离页: \(email)"
@@ -295,6 +297,9 @@ class VM: ObservableObject {
                 guard let self = self else { return }
                 self.busy = false
                 self.status = "打开失败: \(err)"
+            },
+            onStatus: { [weak self] msg in
+                self?.status = msg
             }
         )
     }
@@ -341,7 +346,9 @@ class VM: ObservableObject {
                     self.selected = email
                     self.activeSessionKey = email
                     self.urlText = ""
-                    _ = BrowserPool.shared.openBlank(named: email)
+                    _ = BrowserPool.shared.openBlank(named: email, onStatus: { [weak self] msg in
+                        self?.status = msg
+                    })
                 }
                 return "已新建空白隔离页（已添加空账号）"
             })

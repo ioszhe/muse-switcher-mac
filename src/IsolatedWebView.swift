@@ -207,6 +207,572 @@ struct IsolatedCookie {
     }
 }
 
+// MARK: - 下载管理器（支持 WKDownload、Content-Disposition、blob:/data: 分块下载与右键保存视频）
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+        super.init()
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+final class DownloadableWKWebView: WKWebView {
+    weak var downloadManager: WebDownloadManager?
+
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        guard let dm = downloadManager else { return }
+        let isMediaMenu = menu.items.contains { item in
+            let id = item.identifier?.rawValue.lowercased() ?? ""
+            let title = item.title.lowercased()
+            return id.contains("video") || id.contains("media")
+                || title.contains("视频") || title.contains("video")
+                || title.contains("画中画") || title.contains("picture in picture")
+        }
+        if isMediaMenu {
+            menu.addItem(.separator())
+            let item = NSMenuItem(title: "保存视频…", action: #selector(saveContextVideo(_:)), keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+            _ = dm
+        }
+    }
+
+    @objc private func saveContextVideo(_ sender: Any?) {
+        downloadManager?.downloadContextVideo(from: self)
+    }
+}
+
+final class WebDownloadManager: NSObject, WKDownloadDelegate, WKScriptMessageHandler {
+    static let handlerName = "museDownload"
+
+    private final class DownloadTask {
+        let download: WKDownload
+        let suggestedFilename: String
+        var destinationURL: URL?
+        var completed = false
+        weak var emptyPopup: PopupWindowController?
+        init(download: WKDownload, suggestedFilename: String, emptyPopup: PopupWindowController? = nil) {
+            self.download = download
+            self.suggestedFilename = suggestedFilename
+            self.emptyPopup = emptyPopup
+        }
+    }
+
+    private final class StreamedDownload {
+        let id: String
+        var filename: String
+        let mimeType: String
+        let tempURL: URL
+        var handle: FileHandle?
+        var receivedBytes: Int64 = 0
+        init(id: String, filename: String, mimeType: String, tempURL: URL, handle: FileHandle?) {
+            self.id = id
+            self.filename = filename
+            self.mimeType = mimeType
+            self.tempURL = tempURL
+            self.handle = handle
+        }
+    }
+
+    static let injectedScript: String = #"""
+(function() {
+  if (window.__museDownloadHookInstalled) return;
+  window.__museDownloadHookInstalled = true;
+
+  var activeBlobURLs = new Set();
+  var origCreateObjectURL = URL.createObjectURL ? URL.createObjectURL.bind(URL) : null;
+  var origRevokeObjectURL = URL.revokeObjectURL ? URL.revokeObjectURL.bind(URL) : null;
+  var pendingRevokes = new Set();
+
+  if (origRevokeObjectURL) {
+    URL.revokeObjectURL = function(url) {
+      if (typeof url === 'string' && activeBlobURLs.has(url)) {
+        pendingRevokes.add(url);
+        return;
+      }
+      return origRevokeObjectURL(url);
+    };
+  }
+
+  function post(msg) {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.museDownload) {
+        window.webkit.messageHandlers.museDownload.postMessage(msg);
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function finishBlobUse(url) {
+    activeBlobURLs.delete(url);
+    if (pendingRevokes.has(url)) {
+      pendingRevokes.delete(url);
+      if (origRevokeObjectURL) {
+        try { origRevokeObjectURL(url); } catch (e) {}
+      }
+    }
+  }
+
+  function readChunkAsBase64(blobSlice) {
+    return new Promise(function(resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function() {
+        var r = String(reader.result || '');
+        var idx = r.indexOf(',');
+        resolve(idx >= 0 ? r.slice(idx + 1) : r);
+      };
+      reader.onerror = function() {
+        reject(reader.error || new Error('FileReader error'));
+      };
+      reader.readAsDataURL(blobSlice);
+    });
+  }
+
+  function guessFilename(rawName, href, mime) {
+    var name = (rawName || '').trim();
+    if (!name && href && /^https?:/i.test(href)) {
+      try {
+        var u = new URL(href);
+        var seg = u.pathname.split('/').pop() || '';
+        if (seg) name = decodeURIComponent(seg);
+      } catch (e) {}
+    }
+    if (!name) {
+      if (mime && mime.indexOf('video/webm') === 0) name = 'muse-video.webm';
+      else if (mime && mime.indexOf('video/quicktime') === 0) name = 'muse-video.mov';
+      else if (mime && mime.indexOf('video/') === 0) name = 'muse-video.mp4';
+      else if (mime && mime.indexOf('image/png') === 0) name = 'muse-image.png';
+      else if (mime && mime.indexOf('image/jpeg') === 0) name = 'muse-image.jpg';
+      else if (mime && mime.indexOf('image/webp') === 0) name = 'muse-image.webp';
+      else name = 'download';
+    }
+    return name;
+  }
+
+  function streamUrlToNative(href, filename) {
+    var id = 'dl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+    var isBlob = typeof href === 'string' && href.indexOf('blob:') === 0;
+    if (isBlob) activeBlobURLs.add(href);
+
+    fetch(href).then(function(resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.blob();
+    }).then(async function(blob) {
+      var mime = blob.type || '';
+      var finalName = guessFilename(filename, href, mime);
+      post({ action: 'start', id: id, filename: finalName, mime: mime, size: blob.size });
+      var chunkSize = 1024 * 1024;
+      for (var offset = 0; offset < blob.size; offset += chunkSize) {
+        var b64 = await readChunkAsBase64(blob.slice(offset, offset + chunkSize));
+        post({ action: 'chunk', id: id, data: b64 });
+      }
+      post({ action: 'finish', id: id });
+    }).catch(function(err) {
+      post({ action: 'error', id: id, message: String(err && err.message ? err.message : err) });
+    }).finally(function() {
+      if (isBlob) finishBlobUse(href);
+    });
+  }
+
+  window.__museStreamDownload = streamUrlToNative;
+
+  function maybeHandleAnchor(a) {
+    if (!a || !a.href) return false;
+    var rawHref = a.getAttribute('href') || a.href;
+    if (!rawHref) return false;
+    var hasDownload = a.hasAttribute('download');
+    var downloadName = hasDownload ? (a.getAttribute('download') || '') : '';
+
+    if (rawHref.indexOf('blob:') === 0 || rawHref.indexOf('data:') === 0) {
+      streamUrlToNative(rawHref, downloadName);
+      return true;
+    }
+
+    if (hasDownload && /^https?:/i.test(a.href)) {
+      try {
+        var u = new URL(a.href, location.href);
+        if (u.origin !== location.origin) {
+          post({ action: 'url', url: u.href, filename: guessFilename(downloadName, u.href, '') });
+          return true;
+        }
+      } catch (e) {}
+    }
+    return false;
+  }
+
+  var origClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function() {
+    if (maybeHandleAnchor(this)) return;
+    return origClick.apply(this, arguments);
+  };
+
+  document.addEventListener('click', function(e) {
+    if (!e || !e.target || typeof e.target.closest !== 'function') return;
+    var a = e.target.closest('a');
+    if (!a) return;
+    if (maybeHandleAnchor(a)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  function extractVideoSrc(video) {
+    if (!video) return '';
+    if (video.currentSrc) return video.currentSrc;
+    if (video.src) return video.src;
+    var source = video.querySelector('source[src]');
+    return source ? (source.src || source.getAttribute('src') || '') : '';
+  }
+
+  window.__museLastVideoSrc = '';
+  document.addEventListener('contextmenu', function(e) {
+    var src = '';
+    try {
+      var el = e.target;
+      var video = (el && el.tagName === 'VIDEO') ? el : (el && typeof el.closest === 'function' ? el.closest('video') : null);
+      if (!video && el && typeof el.getBoundingClientRect === 'function') {
+        var videos = document.querySelectorAll('video');
+        var x = e.clientX, y = e.clientY;
+        for (var i = 0; i < videos.length; i++) {
+          var r = videos[i].getBoundingClientRect();
+          if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+            video = videos[i];
+            break;
+          }
+        }
+      }
+      src = extractVideoSrc(video);
+    } catch (err) {}
+    window.__museLastVideoSrc = src || '';
+  }, true);
+
+  window.__museGetContextVideoSrc = function() {
+    if (window.__museLastVideoSrc) return window.__museLastVideoSrc;
+    var videos = document.querySelectorAll('video');
+    for (var i = videos.length - 1; i >= 0; i--) {
+      var s = extractVideoSrc(videos[i]);
+      if (s) return s;
+    }
+    return '';
+  };
+
+  // Preserve reference just in case
+  window.__museOrigCreateObjectURL = origCreateObjectURL;
+})();
+"""#
+
+    weak var ownerSession: BrowserSession?
+    private var lastSaveDirectory: URL?
+    private var activeDownloads: [ObjectIdentifier: DownloadTask] = [:]
+    private var streamedDownloads: [String: StreamedDownload] = [:]
+    private var suggestedFilenameByURL: [String: String] = [:]
+
+    var accountLabel: String {
+        guard let s = ownerSession else { return "隔离页" }
+        return s.isBlank ? "空白页" : s.email
+    }
+
+    init(ownerSession: BrowserSession) {
+        self.ownerSession = ownerSession
+        super.init()
+    }
+
+    private func emitStatus(_ message: String) {
+        BrowserSession.log("\(accountLabel): \(message)")
+        DispatchQueue.main.async { [weak self] in
+            self?.ownerSession?.onStatus?(message)
+        }
+    }
+
+    func handleNavigationAction(_ navigationAction: WKNavigationAction,
+                                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func handleNavigationResponse(_ navigationResponse: WKNavigationResponse,
+                                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let isAttachment: Bool
+        if let http = navigationResponse.response as? HTTPURLResponse {
+            let disp = (http.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
+            isAttachment = disp.contains("attachment")
+        } else {
+            isAttachment = false
+        }
+        if isAttachment || !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func attach(download: WKDownload, from popup: PopupWindowController? = nil) {
+        download.delegate = self
+        let urlStr = download.originalRequest?.url?.absoluteString ?? ""
+        let hint = suggestedFilenameByURL.removeValue(forKey: urlStr) ?? ""
+        let blankPopup = (popup?.webView.url == nil) ? popup : nil
+        activeDownloads[ObjectIdentifier(download)] = DownloadTask(
+            download: download,
+            suggestedFilename: hint,
+            emptyPopup: blankPopup
+        )
+        emitStatus("准备下载: \(hint.isEmpty ? (download.originalRequest?.url?.lastPathComponent ?? "文件") : hint)")
+    }
+
+    func startDownload(urlString: String, suggestedFilename: String = "", in webView: WKWebView) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            emitStatus("未找到可下载的视频地址")
+            return
+        }
+        if trimmed.hasPrefix("blob:") || trimmed.hasPrefix("data:") {
+            guard let urlJSON = jsonStringLiteral(trimmed),
+                  let nameJSON = jsonStringLiteral(suggestedFilename) else { return }
+            webView.evaluateJavaScript("window.__museStreamDownload && window.__museStreamDownload(\(urlJSON), \(nameJSON));") { [weak self] _, err in
+                if let err = err {
+                    self?.emitStatus("下载启动失败: \(err.localizedDescription)")
+                }
+            }
+            return
+        }
+        guard let url = URL(string: trimmed) else {
+            emitStatus("无效下载地址: \(trimmed)")
+            return
+        }
+        if !suggestedFilename.isEmpty {
+            suggestedFilenameByURL[url.absoluteString] = suggestedFilename
+        }
+        var request = URLRequest(url: url)
+        if let referer = webView.url?.absoluteString, !referer.isEmpty {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        webView.startDownload(using: request) { [weak self] download in
+            self?.attach(download: download)
+        }
+    }
+
+    func downloadContextVideo(from webView: WKWebView) {
+        webView.evaluateJavaScript("window.__museGetContextVideoSrc ? window.__museGetContextVideoSrc() : ''") { [weak self] res, err in
+            guard let self = self else { return }
+            if let err = err {
+                self.emitStatus("获取视频地址失败: \(err.localizedDescription)")
+                return
+            }
+            let src = (res as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if src.isEmpty {
+                self.emitStatus("未检测到可保存的视频")
+                return
+            }
+            self.startDownload(urlString: src, suggestedFilename: "", in: webView)
+        }
+    }
+
+    private func jsonStringLiteral(_ value: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let arr = String(data: data, encoding: .utf8) else { return nil }
+        return "(\(arr)[0])"
+    }
+
+    // MARK: WKScriptMessageHandler
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == Self.handlerName,
+              let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+
+        switch action {
+        case "url":
+            guard let urlStr = body["url"] as? String else { return }
+            let filename = body["filename"] as? String ?? ""
+            guard let wv = message.webView ?? ownerSession?.webView else { return }
+            startDownload(urlString: urlStr, suggestedFilename: filename, in: wv)
+
+        case "start":
+            guard let id = body["id"] as? String else { return }
+            let filename = body["filename"] as? String ?? "download"
+            let mime = body["mime"] as? String ?? ""
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("muse_dl_\(UUID().uuidString).tmp")
+            FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+            let handle = try? FileHandle(forWritingTo: tempURL)
+            streamedDownloads[id] = StreamedDownload(
+                id: id, filename: filename, mimeType: mime, tempURL: tempURL, handle: handle
+            )
+            emitStatus("正在读取下载数据: \(sanitizeFilename(filename, mimeType: mime, url: nil))")
+
+        case "chunk":
+            guard let id = body["id"] as? String,
+                  let b64 = body["data"] as? String,
+                  let dl = streamedDownloads[id],
+                  let data = Data(base64Encoded: b64) else { return }
+            dl.handle?.write(data)
+            dl.receivedBytes += Int64(data.count)
+
+        case "finish":
+            guard let id = body["id"] as? String,
+                  let dl = streamedDownloads.removeValue(forKey: id) else { return }
+            try? dl.handle?.close()
+            dl.handle = nil
+            let suggested = sanitizeFilename(dl.filename, mimeType: dl.mimeType, url: nil)
+            let tempURL = dl.tempURL
+            promptSavePanel(suggestedFilename: suggested) { [weak self] dest in
+                guard let self = self else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    return
+                }
+                guard let dest = dest else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    self.emitStatus("已取消保存: \(suggested)")
+                    return
+                }
+                do {
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try FileManager.default.removeItem(at: dest)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: dest)
+                    self.lastSaveDirectory = dest.deletingLastPathComponent()
+                    self.emitStatus("已保存: \(dest.lastPathComponent)")
+                } catch {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    self.emitStatus("保存失败: \(error.localizedDescription)")
+                }
+            }
+
+        case "error":
+            let id = body["id"] as? String ?? ""
+            if let dl = streamedDownloads.removeValue(forKey: id) {
+                try? dl.handle?.close()
+                try? FileManager.default.removeItem(at: dl.tempURL)
+            }
+            let errMsg = body["message"] as? String ?? "未知错误"
+            emitStatus("下载失败: \(errMsg)")
+
+        default:
+            break
+        }
+    }
+
+    // MARK: WKDownloadDelegate
+    func download(_ download: WKDownload,
+                  decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        let task = activeDownloads[ObjectIdentifier(download)]
+        let rawName: String
+        if let hint = task?.suggestedFilename, !hint.isEmpty {
+            rawName = hint
+        } else {
+            rawName = suggestedFilename
+        }
+        let finalName = sanitizeFilename(rawName, mimeType: response.mimeType, url: response.url)
+        promptSavePanel(suggestedFilename: finalName) { [weak self] dest in
+            guard let self = self else {
+                completionHandler(nil)
+                return
+            }
+            guard let dest = dest else {
+                self.emitStatus("已取消保存: \(finalName)")
+                if let p = task?.emptyPopup, p.webView.url == nil {
+                    DispatchQueue.main.async { if p.webView.url == nil { p.close() } }
+                }
+                completionHandler(nil)
+                return
+            }
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try? FileManager.default.removeItem(at: dest)
+            }
+            self.lastSaveDirectory = dest.deletingLastPathComponent()
+            task?.destinationURL = dest
+            self.emitStatus("正在下载: \(dest.lastPathComponent)")
+            if let p = task?.emptyPopup, p.webView.url == nil {
+                DispatchQueue.main.async { if p.webView.url == nil { p.close() } }
+            }
+            completionHandler(dest)
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        let task = activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+        task?.completed = true
+        let name = task?.destinationURL?.lastPathComponent ?? task?.suggestedFilename ?? "文件"
+        emitStatus("已保存: \(name)")
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+        emitStatus("下载失败: \(error.localizedDescription)")
+    }
+
+    private func sanitizeFilename(_ raw: String, mimeType: String?, url: URL?) -> String {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let badChars = CharacterSet(charactersIn: "/:\\\0")
+        name = name.components(separatedBy: badChars).joined(separator: "_")
+        if name.isEmpty || name == "blob" || name == "download" || name == "Unknown" {
+            if let last = url?.lastPathComponent, !last.isEmpty, last != "/", last != "blob" {
+                name = last.components(separatedBy: badChars).joined(separator: "_")
+            } else {
+                name = (mimeType?.lowercased().hasPrefix("video/") == true) ? "muse-video" : "download"
+            }
+        }
+        let ext = (name as NSString).pathExtension.lowercased()
+        if ext.isEmpty, let mime = mimeType?.lowercased() {
+            let mapped: String?
+            if mime.hasPrefix("video/mp4") { mapped = "mp4" }
+            else if mime.hasPrefix("video/webm") { mapped = "webm" }
+            else if mime.hasPrefix("video/quicktime") { mapped = "mov" }
+            else if mime.hasPrefix("video/x-m4v") { mapped = "m4v" }
+            else if mime.hasPrefix("image/png") { mapped = "png" }
+            else if mime.hasPrefix("image/jpeg") { mapped = "jpg" }
+            else if mime.hasPrefix("image/webp") { mapped = "webp" }
+            else if mime.hasPrefix("image/gif") { mapped = "gif" }
+            else if mime.hasPrefix("audio/mpeg") { mapped = "mp3" }
+            else if mime.hasPrefix("audio/mp4") { mapped = "m4a" }
+            else if mime.hasPrefix("audio/wav") { mapped = "wav" }
+            else { mapped = nil }
+            if let m = mapped {
+                name += ".\(m)"
+            }
+        }
+        return name
+    }
+
+    private func promptSavePanel(suggestedFilename: String, completion: @escaping (URL?) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            let panel = NSSavePanel()
+            panel.title = "保存文件"
+            panel.prompt = "保存"
+            panel.canCreateDirectories = true
+            panel.nameFieldStringValue = suggestedFilename
+            panel.directoryURL = self?.lastSaveDirectory
+                ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            if let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible }) {
+                panel.beginSheetModal(for: win) { resp in
+                    completion(resp == .OK ? panel.url : nil)
+                }
+            } else {
+                panel.begin { resp in
+                    completion(resp == .OK ? panel.url : nil)
+                }
+            }
+        }
+    }
+
+    static func isLikelyDirectMediaURL(_ urlString: String) -> Bool {
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" || scheme == "blob" else { return false }
+        let ext = url.pathExtension.lowercased()
+        return ["mp4", "mov", "webm", "m4v", "mkv", "avi"].contains(ext)
+    }
+}
+
 // MARK: - 独立弹窗窗口（保留隔离 dataStore / window.opener，不刷新主网页）
 final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     let id = UUID()
@@ -224,6 +790,7 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
     @Published var pageTitle: String = ""
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
+    @Published var isVideoDocument: Bool = false
 
     init(configuration: WKWebViewConfiguration, initialURL: URL?, accountLabel: String,
          ownerSession: BrowserSession, onClose: @escaping (UUID) -> Void) {
@@ -231,7 +798,9 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         self.ownerSession = ownerSession
         self.onClose = onClose
         self.currentURL = initialURL?.absoluteString ?? ""
-        self.webView = WKWebView(frame: .zero, configuration: configuration)
+        let wv = DownloadableWKWebView(frame: .zero, configuration: configuration)
+        wv.downloadManager = ownerSession.downloadManager
+        self.webView = wv
         super.init()
 
         webView.navigationDelegate = self
@@ -324,6 +893,49 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         ownerSession?.autoPersistCookiesOnly()
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let dm = ownerSession?.downloadManager {
+            dm.handleNavigationAction(navigationAction, decisionHandler: decisionHandler)
+        } else {
+            decisionHandler(navigationAction.shouldPerformDownload ? .download : .allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let isVideo = navigationResponse.response.mimeType?.lowercased().hasPrefix("video/") == true
+        if navigationResponse.isForMainFrame {
+            DispatchQueue.main.async { self.isVideoDocument = isVideo }
+        }
+        if let dm = ownerSession?.downloadManager {
+            dm.handleNavigationResponse(navigationResponse, decisionHandler: decisionHandler)
+        } else {
+            decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        ownerSession?.downloadManager.attach(download: download, from: self)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        ownerSession?.downloadManager.attach(download: download, from: self)
+    }
+
+    func downloadCurrentMedia() {
+        guard let dm = ownerSession?.downloadManager else { return }
+        if controllerHasDirectMedia {
+            dm.startDownload(urlString: currentURL, in: webView)
+        } else {
+            dm.downloadContextVideo(from: webView)
+        }
+    }
+
+    var controllerHasDirectMedia: Bool {
+        isVideoDocument || WebDownloadManager.isLikelyDirectMediaURL(currentURL)
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil else { return nil }
@@ -411,6 +1023,16 @@ private struct PopupContentView: View {
                 .buttonStyle(.plain)
                 .padding(.horizontal, 6)
 
+                if controller.controllerHasDirectMedia {
+                    Button {
+                        controller.downloadCurrentMedia()
+                    } label: {
+                        Image(systemName: "arrow.down.circle").frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help("保存当前视频")
+                }
+
                 Button {
                     guard !controller.currentURL.isEmpty else { return }
                     NSPasteboard.general.clearContents()
@@ -473,11 +1095,20 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     var onLoginChecked: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
+    var onStatus: ((String) -> Void)?
+
+    lazy var downloadManager = WebDownloadManager(ownerSession: self)
 
     private(set) lazy var webView: WKWebView = {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = dataStore
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
+        cfg.userContentController.addUserScript(WKUserScript(
+            source: WebDownloadManager.injectedScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        cfg.userContentController.add(WeakScriptMessageHandler(downloadManager), name: WebDownloadManager.handlerName)
         let saved = try? String(contentsOfFile: AppPaths.webDataDir(email)
             .appendingPathComponent("localStorage.json").path, encoding: .utf8)
         if let raw = saved, !raw.isEmpty,
@@ -490,7 +1121,8 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
                 injectionTime: .atDocumentStart, forMainFrameOnly: true)
             cfg.userContentController.addUserScript(restore)
         }
-        let wv = WKWebView(frame: .zero, configuration: cfg)
+        let wv = DownloadableWKWebView(frame: .zero, configuration: cfg)
+        wv.downloadManager = downloadManager
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.autoresizingMask = [.width, .height]
@@ -734,6 +1366,24 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         }
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        downloadManager.handleNavigationAction(navigationAction, decisionHandler: decisionHandler)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        downloadManager.handleNavigationResponse(navigationResponse, decisionHandler: decisionHandler)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        downloadManager.attach(download: download)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        downloadManager.attach(download: download)
+    }
+
     @discardableResult
     func openPopup(configuration: WKWebViewConfiguration, initialURL: URL?) -> WKWebView {
         let popup = PopupWindowController(
@@ -803,6 +1453,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         popups.removeAll()
         for p in activePopups { p.close() }
         if persist && !isBlank { autoPersist() }
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebDownloadManager.handlerName)
         webView.stopLoading()
         webView.removeFromSuperview()
     }
@@ -889,9 +1540,10 @@ final class BrowserPool: ObservableObject {
     }
 
     @discardableResult
-    func openBlank(named key: String? = nil) -> String {
+    func openBlank(named key: String? = nil, onStatus: ((String) -> Void)? = nil) -> String {
         let id = key ?? ("__blank_" + UUID().uuidString.prefix(8))
         let s = BrowserSession(email: id, isBlank: true)
+        s.onStatus = onStatus
         sessions[id] = s
         BrowserSession.log("\(id): blank isolated page opened")
         return id
@@ -899,11 +1551,13 @@ final class BrowserPool: ObservableObject {
 
     func open(email: String, cookiePath: String,
               onDone: @escaping (Bool) -> Void,
-              onError: @escaping (String) -> Void) {
+              onError: @escaping (String) -> Void,
+              onStatus: ((String) -> Void)? = nil) {
         let s = BrowserSession(email: email, cookiePath: cookiePath)
         sessions[email]?.stop()
         s.onLoginChecked = onDone
         s.onError = onError
+        s.onStatus = onStatus
         _ = s.webView
         sessions[email] = s
         s.prepare {
