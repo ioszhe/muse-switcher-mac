@@ -63,7 +63,7 @@ def export_cookies(profile_id, ak=None):
         rows = c.execute(
             "select host_key,name,encrypted_value,value,path,expires_utc,"
             "is_httponly,is_secure,samesite from cookies "
-            "where host_key like '%muse.ai%'").fetchall()
+            "where host_key like '%muse.ai%' or host_key like '%meta.com%'").fetchall()
         c.close()
     finally:
         for f in (tmp, tmp + "-wal", tmp + "-shm"):

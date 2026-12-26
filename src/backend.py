@@ -79,8 +79,36 @@ def cmd_sync_profiles(args):
     out({"ok": r.get("ok"), "accounts": accs, "count": len(r.get("profiles", []))})
 
 
+def _safe_key(email):
+    return "".join(ch if (ch.isalnum() or ch in ".-_") else "_" for ch in email)
+
+
+def _merge_device_id(email, device_id):
+    if not device_id:
+        return False
+    d = os.path.join(store.DATA_DIR, "webdata", _safe_key(email))
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "localStorage.json")
+    data = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            data = {}
+    if data.get("hatch:debug:device-id") == device_id:
+        return False
+    data["hatch:debug:device-id"] = device_id
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    return True
+
+
 def cmd_sync(args):
     """扫描 ego 已登录 muse 的 profile，导出真实 cookie 存 txt，合并进账号库（type=cookie）。
+    同时同步 hatch:debug:device-id 到 data/webdata/<账号>/localStorage.json。
     传 profileIds（列表）或单个 profileId 时只同步指定 profile。"""
     ids = args.get("profileIds")
     if not ids and args.get("profileId"):
@@ -90,7 +118,9 @@ def cmd_sync(args):
         out(r)
         return
     accs = store.load_accounts()
-    added, updated, cookie_fail = 0, 0, 0
+    added, updated, cookie_fail, id_synced = 0, 0, 0, 0
+    synced_emails = []
+    synced_device_ids = {}
     try:
         import cookie_export
         ak = cookie_export.aes_key() if cookie_export.AES else None
@@ -101,6 +131,11 @@ def cmd_sync(args):
             continue
         email = pr["name"]
         pid = pr["id"]
+        dev_id = (pr.get("deviceId") or "").strip()
+        if dev_id:
+            if _merge_device_id(email, dev_id):
+                id_synced += 1
+            synced_device_ids[email] = dev_id
         cookie_path = None
         if ak:
             try:
@@ -118,14 +153,20 @@ def cmd_sync(args):
                 existing["secret"] = cookie_path
                 existing["profileId"] = pid
                 updated += 1
+                synced_emails.append(email)
             continue
         accs.append({"email": email, "type": "cookie" if cookie_path else "profile",
                      "secret": cookie_path or pid, "profileId": pid, "lastUsed": 0})
         added += 1
+        if cookie_path:
+            synced_emails.append(email)
     store.save_accounts(accs)
     r["added"] = added
     r["updated"] = updated
     r["cookie_fail"] = cookie_fail
+    r["id_synced"] = id_synced
+    r["syncedEmails"] = synced_emails
+    r["syncedDeviceIds"] = synced_device_ids
     r["accounts"] = accs
     out(r)
 

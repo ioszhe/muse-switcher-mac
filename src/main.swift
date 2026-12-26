@@ -311,27 +311,21 @@ class VM: ObservableObject {
         }
     }
 
-    func refreshCookie() {
-        guard let email = selected, !busy else { return }
+    func resetAndRelogin(email: String) {
+        guard !busy else { return }
         guard let acc = accounts.first(where: { $0.email == email }), acc.type == "cookie" else {
             status = "该账号无 cookie 文件，请先从 ego 同步导出"
             return
         }
-        if let s = BrowserPool.shared.session(for: email) {
-            busy = true
-            status = "正在刷新 Cookie: \(email)..."
-            s.loadMuse()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                guard let self = self else { return }
-                self.busy = false
-                self.cookieRevision += 1
-                self.status = "Cookie 已刷新"
-            }
-        } else {
-            openInternal()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                self?.cookieRevision += 1
-            }
+        busy = true
+        selected = email
+        if activeSessionKey == email { activeSessionKey = nil }
+        status = "正在清空隔离态并重导 Cookie: \(email)..."
+        BrowserPool.shared.resetStore(for: email, sourceCookiePath: acc.secret) { [weak self] in
+            guard let self = self else { return }
+            self.cookieRevision += 1
+            self.busy = false
+            self.openInternal()
         }
     }
 
@@ -385,12 +379,39 @@ class VM: ObservableObject {
         busy = true
         status = "正在同步 \(ids.count) 个 ego profile..."
         Backend.shared.call("sync", ["profileIds": ids]) { [weak self] res in
-            self?.handle(res, okMsg: { obj in
+            guard let self = self else { return }
+            self.handle(res, okMsg: { obj in
                 let added = obj["added"] as? Int ?? 0
                 let updated = obj["updated"] as? Int ?? 0
+                let idSynced = obj["id_synced"] as? Int ?? 0
                 let ps = obj["profiles"] as? [[String: Any]] ?? []
                 let okCount = ps.filter { $0["loginOk"] as? Bool == true }.count
-                return "已同步 \(okCount)/\(ps.count) 个登录态：新增 \(added) / 更新 \(updated)"
+                let synced = obj["syncedEmails"] as? [String] ?? []
+                let syncedDeviceIds = obj["syncedDeviceIds"] as? [String: String] ?? [:]
+                var rtUpdated = 0
+                for email in synced {
+                    guard let acc = self.accounts.first(where: { $0.email == email }),
+                          acc.type == "cookie" else { continue }
+                    if let rtPath = AppPaths.replaceRuntimeCookie(email: email, sourcePath: acc.secret) {
+                        rtUpdated += 1
+                        // 若该账号当前已打开内置页，立即向其隔离 dataStore 补注最新 cookie（含 meta.com）
+                        if let s = BrowserPool.shared.session(for: email) {
+                            let fresh = IsolatedCookie.load(path: rtPath)
+                            if !fresh.isEmpty {
+                                s.inject(fresh) {
+                                    DispatchQueue.main.async { self.cookieRevision += 1 }
+                                }
+                            }
+                            if let devId = syncedDeviceIds[email], !devId.isEmpty,
+                               let data = try? JSONSerialization.data(withJSONObject: [devId]),
+                               let arrJson = String(data: data, encoding: .utf8) {
+                                s.webView.evaluateJavaScript("try{localStorage.setItem('hatch:debug:device-id', \(arrJson)[0]);}catch(e){}")
+                            }
+                        }
+                    }
+                }
+                self.cookieRevision += 1
+                return "已同步 \(okCount)/\(ps.count) 个登录态：新增 \(added) / 更新 \(updated)（设备ID \(idSynced)）"
             })
         }
     }
@@ -596,6 +617,7 @@ struct ContentView: View {
     @State private var hadSessions = false
     @State private var nameDraft = ""
     @State private var deleteTarget: Account?
+    @State private var resetTarget: Account?
     @State private var searchText = ""
 
     var body: some View {
@@ -697,6 +719,20 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showProfilePicker) {
             ProfilePickerView(vm: vm)
+        }
+        .alert("确认清空重登", isPresented: Binding(
+            get: { resetTarget != nil },
+            set: { if !$0 { resetTarget = nil } }
+        )) {
+            Button("清空重登", role: .destructive) {
+                if let t = resetTarget {
+                    vm.resetAndRelogin(email: t.email)
+                }
+                resetTarget = nil
+            }
+            Button("取消", role: .cancel) { resetTarget = nil }
+        } message: {
+            Text("将清空「\(resetTarget?.name.isEmpty == false ? resetTarget!.name : (resetTarget?.email ?? ""))」的会话 Cookie 与缓存，保留设备 ID（hatch:debug:device-id 及设备凭证 Cookie），然后从原始 Cookie 文件重新注入并打开 muse.ai。")
         }
         .alert("确认删除账号", isPresented: Binding(
             get: { deleteTarget != nil },
@@ -821,9 +857,9 @@ struct ContentView: View {
                                     }
                                 }
                                 Divider()
-                                Button("刷 Cookie") {
+                                Button("清空重登") {
                                     selectAccount()
-                                    vm.refreshCookie()
+                                    resetTarget = acc
                                 }
                                 Button("刷额度") {
                                     vm.refreshQuota(email: acc.email)
@@ -885,49 +921,29 @@ struct ContentView: View {
 
     private var centerPanel: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 7) {
-                if let key = vm.activeSessionKey,
-                   let s = pool.session(for: key) {
-                    Circle().fill(Color(red: 0.12, green: 0.78, blue: 0.45))
-                        .frame(width: 6, height: 6)
-                    Text(key.hasPrefix("__blank_") ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key))
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                    Text("独立持久化").font(.system(size: 9.5))
-                        .padding(.horizontal, 7).padding(.vertical, 2.5)
-                        .background(Color.blue.opacity(0.06), in: Capsule())
-                        .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
-                    TextField("输入网址后回车", text: $vm.urlText, onCommit: {
-                        s.navigate(vm.urlText)
-                    })
-                        .softField()
-                        .frame(maxWidth: 280)
-                    Spacer(minLength: 4)
-                    if !s.isBlank {
-                        Button("导出 Cookie") { exportCookieFile(email: key, session: s) }
-                            .pillButton()
-                    }
-                    Button {
-                        if s.isBlank { s.navigate(vm.urlText) } else { s.loadMuse() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise").softIconButton()
-                    }
-                    .buttonStyle(.plain)
-                    .help("刷新网页")
-                    Button("释放此页") { pool.release(key); vm.activeSessionKey = nil }
-                        .pillButton()
-                } else {
+            if let key = vm.activeSessionKey,
+               let s = pool.session(for: key) {
+                SessionToolbarView(
+                    session: s,
+                    title: key.hasPrefix("__blank_") ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key),
+                    onExport: { exportCookieFile(email: key, session: s) },
+                    onRelease: { pool.release(key); vm.activeSessionKey = nil },
+                    onStatus: { vm.status = $0 }
+                )
+                .id(key)
+            } else {
+                HStack(spacing: 7) {
                     Circle().fill(Color.gray.opacity(0.35)).frame(width: 6, height: 6)
                     Text("未打开内部页").font(.system(size: 12, weight: .medium))
                     Spacer()
                 }
+                .padding(.horizontal, 12)
+                .frame(height: 44)
+                .overlay(
+                    Rectangle().fill(Color.gray.opacity(0.10)).frame(height: 0.8),
+                    alignment: .bottom
+                )
             }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-            .overlay(
-                Rectangle().fill(Color.gray.opacity(0.10)).frame(height: 0.8),
-                alignment: .bottom
-            )
             if let key = vm.activeSessionKey, let s = pool.session(for: key) {
                 AnyView(IsolatedBrowserView(session: s))
                     .id(key)
@@ -1022,8 +1038,9 @@ struct ContentView: View {
                             Text("Cookie 过期日期").font(.system(size: 10)).foregroundColor(.secondary)
                             Spacer(minLength: 2)
                             if acc.type == "cookie" {
-                                Button("刷 Cookie") { vm.refreshCookie() }
-                                    .pillButton().fixedSize()
+                                Button("清空重登") { resetTarget = acc }
+                                    .destructiveButton().fixedSize()
+                                    .help("清空会话 Cookie 与缓存（保留设备 ID），从原始 Cookie 文件重新注入并打开")
                             }
                         }
                         if acc.type == "cookie",
@@ -1206,6 +1223,121 @@ struct ProfilePickerView: View {
         }
         .padding(14)
         .frame(width: 340, height: 380)
+    }
+}
+
+// MARK: - 内置页顶部工具栏（实时显示当前链接 + 支持前进/后退/复制/跳转）
+struct SessionToolbarView: View {
+    @ObservedObject var session: BrowserSession
+    let title: String
+    let onExport: () -> Void
+    let onRelease: () -> Void
+    let onStatus: (String) -> Void
+
+    @State private var addressDraft = ""
+    @FocusState private var isEditingURL: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Color(red: 0.12, green: 0.78, blue: 0.45))
+                .frame(width: 6, height: 6)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+                .frame(maxWidth: 110, alignment: .leading)
+
+            HStack(spacing: 1) {
+                Button { session.goBack() } label: {
+                    Image(systemName: "chevron.left").softIconButton()
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canGoBack)
+                .opacity(session.canGoBack ? 1 : 0.35)
+                .help("后退")
+
+                Button { session.goForward() } label: {
+                    Image(systemName: "chevron.right").softIconButton()
+                }
+                .buttonStyle(.plain)
+                .disabled(!session.canGoForward)
+                .opacity(session.canGoForward ? 1 : 0.35)
+                .help("前进")
+            }
+
+            HStack(spacing: 4) {
+                TextField("输入网址后回车或点前往", text: $addressDraft)
+                    .focused($isEditingURL)
+                    .onSubmit { submitURL() }
+                    .softField()
+                    .frame(minWidth: 180, maxWidth: .infinity)
+                    .help(session.currentURL.isEmpty ? "当前无链接" : session.currentURL)
+
+                Button("前往") { submitURL() }
+                    .pillButton(primary: true)
+                    .fixedSize()
+
+                Button {
+                    let target = session.currentURL.isEmpty ? addressDraft : session.currentURL
+                    guard !target.isEmpty else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(target, forType: .string)
+                    onStatus("已复制链接")
+                } label: {
+                    Image(systemName: "doc.on.doc").softIconButton()
+                }
+                .buttonStyle(.plain)
+                .disabled(session.currentURL.isEmpty && addressDraft.isEmpty)
+                .help("复制当前链接")
+            }
+
+            if !session.isBlank {
+                Button("导出 Cookie") { onExport() }
+                    .pillButton()
+                    .fixedSize()
+            }
+            Button {
+                session.reload()
+            } label: {
+                Image(systemName: "arrow.clockwise").softIconButton()
+            }
+            .buttonStyle(.plain)
+            .help("刷新当前页面")
+
+            Button("释放此页") { onRelease() }
+                .pillButton()
+                .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+        .overlay(
+            Rectangle().fill(Color.gray.opacity(0.10)).frame(height: 0.8),
+            alignment: .bottom
+        )
+        .onAppear {
+            addressDraft = session.currentURL
+        }
+        .onChange(of: session.currentURL) { newValue in
+            if !isEditingURL {
+                addressDraft = newValue
+            }
+        }
+        .onChange(of: isEditingURL) { editing in
+            if !editing && !session.currentURL.isEmpty {
+                addressDraft = session.currentURL
+            }
+        }
+    }
+
+    private func submitURL() {
+        let trimmed = addressDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if session.navigate(trimmed) {
+            addressDraft = session.currentURL
+            isEditingURL = false
+            onStatus("正在打开 \(session.currentURL)")
+        } else {
+            onStatus("无效地址：\(trimmed)")
+        }
     }
 }
 

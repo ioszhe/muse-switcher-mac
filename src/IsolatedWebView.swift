@@ -47,6 +47,21 @@ enum AppPaths {
         }
         return dest.path
     }
+
+    // 从 ego 重新同步时，将最新导出的源文件覆盖同步到 runtime_cookies
+    @discardableResult
+    static func replaceRuntimeCookie(email: String, sourcePath: String?) -> String? {
+        guard let src = sourcePath, !src.isEmpty,
+              FileManager.default.fileExists(atPath: src) else { return nil }
+        let dest = runtimeCookiePath(email)
+        try? FileManager.default.createDirectory(at: runtimeCookieDir, withIntermediateDirectories: true)
+        if let content = try? String(contentsOfFile: src, encoding: .utf8) {
+            try? content.write(to: dest, atomically: true, encoding: .utf8)
+            BrowserSession.log("\(email): replace runtime cookie from ego sync \(dest.path)")
+            return dest.path
+        }
+        return nil
+    }
 }
 
 // MARK: - Cookie 文件解析（与 data/cookies/*.txt 同格式）
@@ -74,7 +89,7 @@ struct IsolatedCookie {
             let exp = (d["expires"] as? NSNumber)?.doubleValue ?? -1
             if exp > 0 && exp < now { return nil }
             let domain = ((d["domain"] as? String) ?? "muse.ai")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             return IsolatedCookie(
                 name: name, value: value, domain: domain,
                 path: (d["path"] as? String) ?? "/",
@@ -128,14 +143,269 @@ struct IsolatedCookie {
     }
 }
 
+// MARK: - 独立弹窗窗口（保留隔离 dataStore / window.opener，不刷新主网页）
+final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+    let id = UUID()
+    let webView: WKWebView
+    let accountLabel: String
+    private weak var ownerSession: BrowserSession?
+    private var window: NSWindow?
+    private var urlObservation: NSKeyValueObservation?
+    private var titleObservation: NSKeyValueObservation?
+    private var backObservation: NSKeyValueObservation?
+    private var forwardObservation: NSKeyValueObservation?
+    private var onClose: ((UUID) -> Void)?
+
+    @Published var currentURL: String = ""
+    @Published var pageTitle: String = ""
+    @Published var canGoBack: Bool = false
+    @Published var canGoForward: Bool = false
+
+    init(configuration: WKWebViewConfiguration, initialURL: URL?, accountLabel: String,
+         ownerSession: BrowserSession, onClose: @escaping (UUID) -> Void) {
+        self.accountLabel = accountLabel
+        self.ownerSession = ownerSession
+        self.onClose = onClose
+        self.currentURL = initialURL?.absoluteString ?? ""
+        self.webView = WKWebView(frame: .zero, configuration: configuration)
+        super.init()
+
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.autoresizingMask = [.width, .height]
+
+        urlObservation = webView.observe(\.url, options: [.initial, .new]) { [weak self] w, _ in
+            let str = w.url?.absoluteString ?? ""
+            DispatchQueue.main.async {
+                guard let self = self, !str.isEmpty, self.currentURL != str else { return }
+                self.currentURL = str
+            }
+        }
+        titleObservation = webView.observe(\.title, options: [.initial, .new]) { [weak self] w, _ in
+            let t = w.title ?? ""
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.pageTitle = t
+                if !t.isEmpty {
+                    self.window?.title = "\(self.accountLabel) · \(t)"
+                }
+            }
+        }
+        backObservation = webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] w, _ in
+            let v = w.canGoBack
+            DispatchQueue.main.async { self?.canGoBack = v }
+        }
+        forwardObservation = webView.observe(\.canGoForward, options: [.initial, .new]) { [weak self] w, _ in
+            let v = w.canGoForward
+            DispatchQueue.main.async { self?.canGoForward = v }
+        }
+    }
+
+    func show() {
+        let content = PopupContentView(controller: self)
+        let host = NSHostingView(rootView: content)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 700),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "\(accountLabel) · 弹窗"
+        win.minSize = NSSize(width: 480, height: 360)
+        win.contentView = host
+        win.delegate = self
+        win.isReleasedWhenClosed = false
+        win.titlebarAppearsTransparent = false
+
+        if let parent = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0 !== win }) {
+            let pf = parent.frame
+            let wf = win.frame
+            let x = pf.midX - wf.width / 2
+            let y = pf.midY - wf.height / 2
+            win.setFrameOrigin(NSPoint(x: x, y: y))
+        } else {
+            win.center()
+        }
+        self.window = win
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func navigate(_ input: String) {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if !text.contains("://") { text = "https://" + text }
+        let parsed = URL(string: text)
+            ?? text.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap { URL(string: $0) }
+        guard let url = parsed, let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
+        currentURL = url.absoluteString
+        BrowserSession.log("\(accountLabel): popup navigate \(url.absoluteString)")
+        webView.load(URLRequest(url: url))
+    }
+
+    func reload() {
+        if webView.url != nil {
+            webView.reload()
+        } else if !currentURL.isEmpty {
+            navigate(currentURL)
+        }
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        ownerSession?.autoPersistCookiesOnly()
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard navigationAction.targetFrame == nil else { return nil }
+        return ownerSession?.openPopup(configuration: configuration, initialURL: navigationAction.request.url)
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        BrowserSession.log("\(accountLabel): popup window.close()")
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        urlObservation?.invalidate()
+        titleObservation?.invalidate()
+        backObservation?.invalidate()
+        forwardObservation?.invalidate()
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        ownerSession?.autoPersistCookiesOnly()
+        let callback = onClose
+        onClose = nil
+        window = nil
+        callback?(id)
+    }
+}
+
+private struct PopupWebViewHost: NSViewRepresentable {
+    let webView: WKWebView
+    func makeNSView(context: Context) -> WKWebView { webView }
+    func updateNSView(_ nsView: WKWebView, context: Context) {}
+}
+
+private struct PopupContentView: View {
+    @ObservedObject var controller: PopupWindowController
+    @State private var addressDraft = ""
+    @FocusState private var isEditingURL: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("隔离弹窗")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.blue.opacity(0.08), in: Capsule())
+
+                Button { if controller.webView.canGoBack { controller.webView.goBack() } } label: {
+                    Image(systemName: "chevron.left").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(!controller.canGoBack)
+                .opacity(controller.canGoBack ? 1 : 0.35)
+                .help("后退")
+
+                Button { if controller.webView.canGoForward { controller.webView.goForward() } } label: {
+                    Image(systemName: "chevron.right").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(!controller.canGoForward)
+                .opacity(controller.canGoForward ? 1 : 0.35)
+                .help("前进")
+
+                TextField("输入网址后回车", text: $addressDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 26)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.gray.opacity(0.22), lineWidth: 0.8))
+                    .focused($isEditingURL)
+                    .onSubmit {
+                        controller.navigate(addressDraft)
+                        isEditingURL = false
+                    }
+                    .help(controller.currentURL)
+
+                Button("前往") {
+                    controller.navigate(addressDraft)
+                    isEditingURL = false
+                }
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                .buttonStyle(.plain)
+                .padding(.horizontal, 6)
+
+                Button {
+                    guard !controller.currentURL.isEmpty else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(controller.currentURL, forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.currentURL.isEmpty)
+                .help("复制当前链接")
+
+                Button { controller.reload() } label: {
+                    Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help("刷新")
+
+                Button("关闭") { controller.close() }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 6)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 42)
+            .background(Color(NSColor.windowBackgroundColor))
+            .overlay(Rectangle().fill(Color.gray.opacity(0.18)).frame(height: 0.8), alignment: .bottom)
+
+            PopupWebViewHost(webView: controller.webView)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear { addressDraft = controller.currentURL }
+        .onChange(of: controller.currentURL) { newValue in
+            if !isEditingURL { addressDraft = newValue }
+        }
+        .onChange(of: isEditingURL) { editing in
+            if !editing && !controller.currentURL.isEmpty {
+                addressDraft = controller.currentURL
+            }
+        }
+    }
+}
+
 // MARK: - 单账号隔离会话：按账号 UUID 持久化 WKWebsiteDataStore + 自动落盘
-final class BrowserSession: NSObject, WKNavigationDelegate {
+final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let email: String
     let cookiePath: String?
     let isBlank: Bool
     private let dataStore: WKWebsiteDataStore
     private let storeID: UUID
     private var loginCheckWork: DispatchWorkItem?
+    private var urlObservation: NSKeyValueObservation?
+    private var backObservation: NSKeyValueObservation?
+    private var forwardObservation: NSKeyValueObservation?
+    private var popups: [UUID: PopupWindowController] = [:]
+
+    @Published var currentURL: String = ""
+    @Published var canGoBack: Bool = false
+    @Published var canGoForward: Bool = false
 
     var onLoginChecked: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
@@ -143,7 +413,7 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
     private(set) lazy var webView: WKWebView = {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = dataStore
-        cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
         let saved = try? String(contentsOfFile: AppPaths.webDataDir(email)
             .appendingPathComponent("localStorage.json").path, encoding: .utf8)
         if let raw = saved, !raw.isEmpty,
@@ -152,13 +422,29 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
                .replacingOccurrences(of: "\n", with: "\\n").data(using: .utf8),
            let script = String(data: escaped, encoding: .utf8) {
             let restore = WKUserScript(
-                source: "try{var d=JSON.parse('\(script)');Object.keys(d).forEach(function(k){localStorage.setItem(k,d[k]);});}catch(e){}",
+                source: "try{if(location.hostname.indexOf('muse.ai')>=0){var d=JSON.parse('\(script)');Object.keys(d).forEach(function(k){localStorage.setItem(k,d[k]);});}}catch(e){}",
                 injectionTime: .atDocumentStart, forMainFrameOnly: true)
             cfg.userContentController.addUserScript(restore)
         }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = self
+        wv.uiDelegate = self
         wv.autoresizingMask = [.width, .height]
+        urlObservation = wv.observe(\.url, options: [.initial, .new]) { [weak self] w, _ in
+            let str = w.url?.absoluteString ?? ""
+            DispatchQueue.main.async {
+                guard let self = self, self.currentURL != str else { return }
+                self.currentURL = str
+            }
+        }
+        backObservation = wv.observe(\.canGoBack, options: [.initial, .new]) { [weak self] w, _ in
+            let v = w.canGoBack
+            DispatchQueue.main.async { self?.canGoBack = v }
+        }
+        forwardObservation = wv.observe(\.canGoForward, options: [.initial, .new]) { [weak self] w, _ in
+            let v = w.canGoForward
+            DispatchQueue.main.async { self?.canGoForward = v }
+        }
         return wv
     }()
 
@@ -185,26 +471,36 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
         let store = dataStore.httpCookieStore
         let group = DispatchGroup()
         for c in cookies {
+            let domain = c.name.hasPrefix("__Host-")
+                ? c.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                : c.domain
             var props: [HTTPCookiePropertyKey: Any] = [
                 .name: c.name,
                 .value: c.value,
-                .domain: c.domain,
-                .path: c.path,
-                .secure: c.secure
+                .domain: domain,
+                .path: c.name.hasPrefix("__Host-") ? "/" : c.path,
+                .secure: c.name.hasPrefix("__Host-") ? true : c.secure
             ]
+            if c.httpOnly {
+                props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+            }
             if c.expires > 0 {
                 props[.expires] = Date(timeIntervalSince1970: c.expires)
             }
-            if let ss = c.sameSite {
-                props[.sameSitePolicy] = ss
+            if let ss = c.sameSite?.lowercased() {
+                if ss == "lax" {
+                    props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
+                } else if ss == "strict" {
+                    props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
+                }
             }
             guard let cookie = HTTPCookie(properties: props) else {
-                Self.log("\(self.email): cookie 构造失败 \(c.name)")
+                Self.log("\(self.email): cookie 构造失败 \(c.name) domain=\(domain)")
                 continue
             }
             group.enter()
             store.setCookie(cookie) {
-                Self.log("\(self.email): setCookie \(c.name) domain=\(c.domain)")
+                Self.log("\(self.email): setCookie \(c.name) domain=\(domain)")
                 group.leave()
             }
         }
@@ -216,17 +512,47 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
 
     func loadMuse() {
         guard let url = URL(string: "https://muse.ai/") else { return }
+        currentURL = url.absoluteString
         Self.log("\(email): load \(url.absoluteString)")
         webView.load(URLRequest(url: url))
     }
 
-    func navigate(_ input: String) {
+    @discardableResult
+    func navigate(_ input: String) -> Bool {
         var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return false }
         if !text.contains("://") { text = "https://" + text }
-        guard let url = URL(string: text) else { return }
+        let parsed = URL(string: text)
+            ?? text.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap { URL(string: $0) }
+        guard let url = parsed, let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            Self.log("\(email): invalid url input=\(input)")
+            onError?("无效地址: \(input)")
+            return false
+        }
+        currentURL = url.absoluteString
         Self.log("\(email): navigate \(url.absoluteString)")
         webView.load(URLRequest(url: url))
+        return true
+    }
+
+    func reload() {
+        if webView.url != nil {
+            Self.log("\(email): reload \(webView.url?.absoluteString ?? "")")
+            webView.reload()
+        } else if !currentURL.isEmpty {
+            _ = navigate(currentURL)
+        } else if !isBlank {
+            loadMuse()
+        }
+    }
+
+    func goBack() {
+        if webView.canGoBack { webView.goBack() }
+    }
+
+    func goForward() {
+        if webView.canGoForward { webView.goForward() }
     }
 
     // 首次（store 无登录 cookie）从 txt 引导注入；之后直接用持久化 store，避免旧 txt 覆盖新登录态
@@ -237,12 +563,32 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
                 (c.name == "hatch_sess" || c.name == "hatch_gw" || c.name == "datr")
                     && (c.domain.contains("muse.ai") || c.domain.contains("hatch"))
             }
+            let cookies = self.cookiePath.map { IsolatedCookie.load(path: $0) } ?? []
             if hasLogin {
-                Self.log("\(self.email): reuse persisted store \(self.storeID) (\(existing.count) cookies)")
-                DispatchQueue.main.async { completion() }
+                // 若持久化 store 已有 muse.ai 登录态，检查是否缺少 meta.com 的 fs 登录态；缺失时一并补注全部 meta.com SSO cookie（保证 datr 与 fs 成对有效）
+                let existingHasMetaSession = existing.contains { c in
+                    c.name == "fs" && c.domain.lowercased().contains("meta.com")
+                }
+                let fileMetaCookies = cookies.filter { $0.domain.lowercased().contains("meta.com") }
+                let toInject: [IsolatedCookie]
+                if !existingHasMetaSession && !fileMetaCookies.isEmpty {
+                    toInject = fileMetaCookies
+                } else {
+                    let existingTrimmed = Set(existing.map { "\($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\($0.name)" })
+                    toInject = fileMetaCookies.filter { c in
+                        let k = "\(c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\(c.name)"
+                        return !existingTrimmed.contains(k)
+                    }
+                }
+                if toInject.isEmpty {
+                    Self.log("\(self.email): reuse persisted store \(self.storeID) (\(existing.count) cookies)")
+                    DispatchQueue.main.async { completion() }
+                } else {
+                    Self.log("\(self.email): supplement \(toInject.count) meta.com cookies into store \(self.storeID)")
+                    self.inject(toInject) { completion() }
+                }
                 return
             }
-            let cookies = self.cookiePath.map { IsolatedCookie.load(path: $0) } ?? []
             if cookies.isEmpty {
                 Self.log("\(self.email): no initial cookies, store \(self.storeID)")
                 DispatchQueue.main.async { completion() }
@@ -252,8 +598,8 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
         }
     }
 
-    // 自动持久化：实时 cookie 写回 txt + localStorage 写回 data/webdata/<账号>/
-    func autoPersist(completion: (() -> Void)? = nil) {
+    // 仅持久化共享 dataStore 的 cookie，不覆盖 muse.ai 的 localStorage.json
+    func autoPersistCookiesOnly(completion: (() -> Void)? = nil) {
         guard !isBlank else { completion?(); return }
         exportCookies { [weak self] cookies in
             guard let self = self else { completion?(); return }
@@ -264,6 +610,20 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
                     try? text.write(toFile: path, atomically: true, encoding: .utf8)
                     Self.log("\(self.email): auto-persist cookies=\(cookies.count) -> \(path)")
                 }
+            }
+            completion?()
+        }
+    }
+
+    // 自动持久化：实时 cookie 写回 txt + 仅在 muse.ai 域名下把 localStorage 写回 data/webdata/<账号>/
+    func autoPersist(completion: (() -> Void)? = nil) {
+        guard !isBlank else { completion?(); return }
+        autoPersistCookiesOnly { [weak self] in
+            guard let self = self else { completion?(); return }
+            let host = self.webView.url?.host?.lowercased() ?? ""
+            guard host.contains("muse.ai") else {
+                completion?()
+                return
             }
             self.webView.evaluateJavaScript("JSON.stringify(Object.fromEntries(Object.entries(localStorage)))") { res, _ in
                 if let json = res as? String, !json.isEmpty, json != "{}" {
@@ -287,9 +647,10 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
                 if exp > 0 && exp < now { return nil }
                 return IsolatedCookie(
                     name: c.name, value: c.value,
-                    domain: c.domain.hasPrefix(".") ? c.domain : "." + c.domain,
+                    domain: c.domain,
                     path: c.path,
-                    expires: exp, secure: c.isSecure, httpOnly: c.isHTTPOnly, sameSite: nil
+                    expires: exp, secure: c.isSecure, httpOnly: c.isHTTPOnly,
+                    sameSite: c.sameSitePolicy?.rawValue
                 )
             }
             Self.log("\(self.email): exportCookies \(list.count)")
@@ -297,7 +658,44 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
         }
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let u = webView.url?.absoluteString, !u.isEmpty {
+            DispatchQueue.main.async { self.currentURL = u }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let u = webView.url?.absoluteString, !u.isEmpty {
+            DispatchQueue.main.async { self.currentURL = u }
+        }
+    }
+
+    @discardableResult
+    func openPopup(configuration: WKWebViewConfiguration, initialURL: URL?) -> WKWebView {
+        let popup = PopupWindowController(
+            configuration: configuration,
+            initialURL: initialURL,
+            accountLabel: isBlank ? "空白页" : email,
+            ownerSession: self
+        ) { [weak self] id in
+            self?.popups.removeValue(forKey: id)
+        }
+        popups[popup.id] = popup
+        Self.log("\(email): open popup \(initialURL?.absoluteString ?? "(blank)")")
+        popup.show()
+        return popup.webView
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard navigationAction.targetFrame == nil else { return nil }
+        return openPopup(configuration: configuration, initialURL: navigationAction.request.url)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let u = webView.url?.absoluteString, !u.isEmpty {
+            DispatchQueue.main.async { self.currentURL = u }
+        }
         loginCheckWork?.cancel()
         autoPersist()
         let work = DispatchWorkItem { [weak self] in self?.checkLogin(attempt: 1) }
@@ -332,9 +730,15 @@ final class BrowserSession: NSObject, WKNavigationDelegate {
         }
     }
 
-    func stop() {
+    func stop(persist: Bool = true) {
         loginCheckWork?.cancel()
-        if !isBlank { autoPersist() }
+        urlObservation?.invalidate()
+        backObservation?.invalidate()
+        forwardObservation?.invalidate()
+        let activePopups = Array(popups.values)
+        popups.removeAll()
+        for p in activePopups { p.close() }
+        if persist && !isBlank { autoPersist() }
         webView.stopLoading()
         webView.removeFromSuperview()
     }
@@ -362,8 +766,57 @@ final class BrowserPool: ObservableObject {
         return sessions[email]
     }
 
-    func release(_ email: String) {
-        sessions.removeValue(forKey: email)?.stop()
+    func release(_ email: String, persist: Bool = true) {
+        sessions.removeValue(forKey: email)?.stop(persist: persist)
+    }
+
+    func resetStore(for email: String, sourceCookiePath: String?, completion: @escaping () -> Void) {
+        // 先保留当前设备唯一标识 cookie（如 datr / hatch_native_auth_device / __Host-hatch_one_tap / ig_did）
+        let deviceCookieNames: Set<String> = [
+            "datr", "hatch_native_auth_device", "__Host-hatch_one_tap", "ig_did"
+        ]
+        let rtPath = AppPaths.runtimeCookiePath(email)
+        let savedRuntime = IsolatedCookie.load(path: rtPath.path)
+        let savedDeviceCookies = savedRuntime.filter { deviceCookieNames.contains($0.name) }
+
+        // 关闭现有实例且不回写旧运行态，避免异步落盘覆盖刚清理的文件
+        release(email, persist: false)
+        // 删除 runtime_cookies；保留 data/webdata/<email>/localStorage.json（内含 hatch:debug:device-id）
+        try? FileManager.default.removeItem(at: rtPath)
+
+        // 生成新的 runtime_cookies：以源文件为准，若源文件缺失某些设备 ID cookie 则回填保留
+        if let src = sourceCookiePath, !src.isEmpty, FileManager.default.fileExists(atPath: src) {
+            var merged = IsolatedCookie.load(path: src)
+            let srcKeys = Set(merged.map { "\($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\($0.name)" })
+            for dc in savedDeviceCookies {
+                let k = "\(dc.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\(dc.name)"
+                if !srcKeys.contains(k) {
+                    merged.append(dc)
+                }
+            }
+            if !merged.isEmpty {
+                try? FileManager.default.createDirectory(at: AppPaths.runtimeCookieDir, withIntermediateDirectories: true)
+                try? IsolatedCookie.serialize(merged).write(to: rtPath, atomically: true, encoding: .utf8)
+                BrowserSession.log("\(email): reset runtime cookie (preserved device IDs, total=\(merged.count))")
+            }
+        }
+
+        let id = BrowserSession.identifier(for: email)
+        let store = WKWebsiteDataStore(forIdentifier: id)
+        // 仅清理 Cookie 和缓存，保留 localStorage 中的设备标识
+        let clearTypes: Set<String> = [
+            WKWebsiteDataTypeCookies,
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeServiceWorkerRegistrations,
+            WKWebsiteDataTypeSessionStorage
+        ]
+        store.removeData(ofTypes: clearTypes, modifiedSince: .distantPast) {
+            BrowserSession.log("\(email): store \(id) cookies/cache cleared (localStorage & device-id preserved)")
+            DispatchQueue.main.async { completion() }
+        }
     }
 
     func releaseAll() {

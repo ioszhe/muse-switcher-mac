@@ -158,7 +158,10 @@ def fetch_quota(cookie_path):
         return {"ok": False, "error": "读取 cookie 失败: %s" % e}
     if not cookies:
         return {"ok": False, "error": "无有效 cookie"}
-    cookie = "; ".join("%s=%s" % (c["name"], c["value"]) for c in cookies)
+    muse_cookies = [c for c in cookies if not c.get("domain") or "muse.ai" in str(c.get("domain", "")).lower()]
+    if not muse_cookies:
+        return {"ok": False, "error": "无有效 muse.ai cookie"}
+    cookie = "; ".join("%s=%s" % (c["name"], c["value"]) for c in muse_cookies)
     aid = _load_action_id()
     for attempt in range(3):
         st, body = _request(

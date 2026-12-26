@@ -109,7 +109,13 @@ for (var pr of list) {{
     await p.waitForTimeout(2500);
     var loginOk=false;
     try {{ await p.waitForSelector("loc=css:textarea",{{timeout:8000}}); loginOk=true; }} catch(e){{}}
-    out.push({{id:pr.id,name:pr.name,loginOk:loginOk}});
+    var deviceId="";
+    if(loginOk){{
+      try {{
+        deviceId=await p.evaluate(function(){{ return localStorage.getItem("hatch:debug:device-id") || ""; }});
+      }} catch(e){{}}
+    }}
+    out.push({{id:pr.id,name:pr.name,loginOk:loginOk,deviceId:deviceId}});
   }} catch(e) {{
     out.push({{id:pr.id,name:pr.name,loginOk:false,error:e.message}});
   }} finally {{

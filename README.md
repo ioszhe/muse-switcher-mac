@@ -30,6 +30,22 @@
 
 ---
 
+## 📋 更新日志
+
+### v2.0.1
+- **内置页顶部工具栏升级**：实时显示当前具体链接（KVO 监听重定向与 SPA 路由），新增后退/前进、显式「前往」按钮及复制链接按钮，修复打开新地址无响应问题。
+- **独立隔离弹窗窗口**：点击 `target="_blank"` / `window.open()`（如 Meta 账户中心）改为弹出独立隔离窗口，共享当前账号的 `WKWebsiteDataStore` 与 `window.opener`，不跳转、不刷新主页面；仅在 `muse.ai` 域名下读写 `localStorage.json`。
+- **Meta SSO & 设备 ID 同步**：
+  - `cookie_export.py` 扩展为同时导出 `muse.ai` 与 `meta.com` Cookie（含 `fs` / `datr`），修复 WebKit Cookie 注入时的前导点、`__Host-`、`HttpOnly` 与 `SameSite` 处理。
+  - `ego_bridge.py` + `backend.py` 同步 `hatch:debug:device-id` 到 `data/webdata/<账号>/localStorage.json`，并在同步完成时自动更新 `runtime_cookies` 与已打开实例。
+  - `quota.py` 查询额度时过滤仅发送 `muse.ai` 域名 Cookie。
+- **「清空重登」功能**：原「更新 Cookie」改为带二次确认的「清空重登」，仅清理会话 Cookie 与缓存，严格保留 `WKWebsiteDataStore` UUID、`hatch:debug:device-id` 与设备凭证 Cookie（`datr`、`hatch_native_auth_device`、`__Host-hatch_one_tap`、`ig_did`）。
+
+### v2.0.0
+- 初始开源版本，内置全新玻璃感 M 图标与完整 macOS 应用包。
+
+---
+
 ## 📁 目录结构
 
 ```text
