@@ -4,15 +4,79 @@ import SwiftUI
 import WebKit
 import CryptoKit
 
-// MARK: - 应用数据目录（.app 同级的 data/，与 backend.py 共用）
+// MARK: - 应用数据目录（遵循 macOS 规范：~/Library/Application Support/MuseSwitcher/data/，支持 MUSE_DATA_DIR 覆盖）
 enum AppPaths {
-    static var dataDir: URL {
+    private static var migrationDone = false
+
+    static var legacyDataDir: URL {
         let exe = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         var dir = exe.deletingLastPathComponent()
         if dir.lastPathComponent == "MacOS" {
             dir = dir.deletingLastPathComponent().deletingLastPathComponent()
         }
         return dir.deletingLastPathComponent().appendingPathComponent("data")
+    }
+
+    static var dataDir: URL {
+        let fm = FileManager.default
+        let target: URL
+        let isEnvOverride: Bool
+        if let env = ProcessInfo.processInfo.environment["MUSE_DATA_DIR"], !env.isEmpty {
+            target = URL(fileURLWithPath: env, isDirectory: true)
+            isEnvOverride = true
+        } else {
+            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            target = appSupport
+                .appendingPathComponent("MuseSwitcher", isDirectory: true)
+                .appendingPathComponent("data", isDirectory: true)
+            isEnvOverride = false
+        }
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        if !migrationDone {
+            migrationDone = true
+            if !isEnvOverride {
+                migrateLegacyIfNeeded(from: legacyDataDir, to: target)
+            }
+        }
+        return target
+    }
+
+    private static func migrateLegacyIfNeeded(from legacy: URL, to target: URL) {
+        let fm = FileManager.default
+        let legacyStd = legacy.standardizedFileURL.path
+        let targetStd = target.standardizedFileURL.path
+        guard legacyStd != targetStd else { return }
+        let targetAccounts = target.appendingPathComponent("accounts.json").path
+        guard !fm.fileExists(atPath: targetAccounts) else { return }
+        guard fm.fileExists(atPath: legacy.appendingPathComponent("accounts.json").path) else { return }
+        guard let items = try? fm.contentsOfDirectory(atPath: legacy.path) else { return }
+
+        for item in items {
+            let src = legacy.appendingPathComponent(item)
+            let dst = target.appendingPathComponent(item)
+            if !fm.fileExists(atPath: dst.path) {
+                try? fm.copyItem(at: src, to: dst)
+            }
+        }
+
+        // 将 accounts.json 中指向旧 data/ 目录的 secret 路径重写为新目录
+        let accountsURL = target.appendingPathComponent("accounts.json")
+        if let data = try? Data(contentsOf: accountsURL),
+           var arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            let oldPrefix = legacyStd.hasSuffix("/") ? legacyStd : legacyStd + "/"
+            let newPrefix = targetStd.hasSuffix("/") ? targetStd : targetStd + "/"
+            var changed = false
+            for i in arr.indices {
+                if let sec = arr[i]["secret"] as? String, sec.hasPrefix(oldPrefix) {
+                    arr[i]["secret"] = newPrefix + String(sec.dropFirst(oldPrefix.count))
+                    changed = true
+                }
+            }
+            if changed, let updated = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted]) {
+                try? updated.write(to: accountsURL, options: .atomic)
+            }
+        }
     }
 
     static func safeKey(_ email: String) -> String {
@@ -745,7 +809,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     static func log(_ line: String) {
         let text = "\(ISO8601DateFormatter().string(from: Date())) \(line)\n"
-        let path = "/tmp/shanghaoqi_webview.log"
+        let path = AppPaths.dataDir.appendingPathComponent("webview.log").path
         if let handle = FileHandle(forWritingAtPath: path) {
             handle.seekToEndOfFile()
             handle.write(text.data(using: .utf8) ?? Data())

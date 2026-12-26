@@ -66,7 +66,7 @@ cookie上号器Mac/
 └── README.md
 ```
 
-> **隐私说明**：所有账号、Cookie、运行态会话及额度缓存均保存在应用同级的 `data/` 目录中，并已通过 `.gitignore` 排除，**不会**被提交到仓库。
+> **数据目录与隐私说明**：所有账号、Cookie、运行态会话及额度缓存均遵循 macOS 规范保存在 `~/Library/Application Support/MuseSwitcher/data/`（可通过 `MUSE_DATA_DIR` 覆盖），旧版 `.app` 同级 `data/` 会在首次启动时自动复制迁移且不删除原目录；仓库通过 `.gitignore` 排除一切隐私数据。
 
 ---
 

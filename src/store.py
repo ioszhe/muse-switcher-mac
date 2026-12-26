@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""账号库与配置持久化。数据落在 .app 同级的 data/ 目录。"""
+"""账号库与配置持久化。遵循 macOS 规范：~/Library/Application Support/MuseSwitcher/data/（支持 MUSE_DATA_DIR 覆盖）。"""
 import json, os, hashlib, time
 
-DATA_DIR = os.environ.get("MUSE_DATA_DIR") or os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+DATA_DIR = os.environ.get("MUSE_DATA_DIR") or os.path.expanduser(
+    "~/Library/Application Support/MuseSwitcher/data")
 ACCOUNTS = os.path.join(DATA_DIR, "accounts.json")
 CONFIG = os.path.join(DATA_DIR, "config.json")
 
