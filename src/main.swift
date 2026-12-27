@@ -21,6 +21,32 @@ struct QuotaInfo: Codable, Equatable {
     var extra: String = ""
     var status: String = ""
     var ts: Int = 0
+
+    var remainingTokensLabel: String? {
+        let raw = extra.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if let regex = try? NSRegularExpression(pattern: "\\(([\\d.,]+\\s*[KMBT]?)\\s*tokens?\\s*left\\)", options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let r = Range(match.range(at: 1), in: raw) {
+            let num = raw[r].replacingOccurrences(of: " ", with: "")
+            return "剩\(num) tokens"
+        }
+        if let regex = try? NSRegularExpression(pattern: "\\(([^)]*left[^)]*)\\)", options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+           let r = Range(match.range(at: 1), in: raw) {
+            let inner = String(raw[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty { return inner }
+        }
+        return nil
+    }
+
+    var listDisplayText: String {
+        let base = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rem = remainingTokensLabel {
+            return base.isEmpty ? rem : "\(base) · \(rem)"
+        }
+        return base
+    }
 }
 
 struct EgoProfile: Identifiable {
@@ -149,8 +175,32 @@ class VM: ObservableObject {
         }
     }
 
-    func refresh() {
+    func loadInitial() {
         Backend.shared.call("load") { [weak self] in self?.handle($0, okMsg: { _ in "已刷新" }) }
+    }
+
+    func refresh() {
+        Backend.shared.call("load") { [weak self] res in
+            guard let self = self else { return }
+            self.busy = false
+            switch res {
+            case .success(let obj):
+                if let list = obj["accounts"] as? [[String: Any]] {
+                    self.applyAccounts(list)
+                    if self.selected == nil || !self.accounts.contains(where: { $0.email == self.selected }) {
+                        self.selected = self.accounts.first?.email
+                    }
+                }
+                if let cfg = obj["config"] as? [String: Any] {
+                    self.keepAlive = cfg["KeepAlive"] as? Int ?? self.keepAlive
+                }
+                self.cookieRevision += 1
+                let ok = obj["ok"] as? Bool ?? false
+                self.status = ok ? "已刷新账号状态" : ("失败: " + (obj["error"] as? String ?? "未知错误"))
+            case .failure(let e):
+                self.status = "调用失败: \(e.localizedDescription)"
+            }
+        }
     }
 
     func refreshQuotas() {
@@ -559,12 +609,15 @@ struct AccountCard: View {
                         Text(isOpen ? "已开 · 内置页" : "未开")
                             .font(.system(size: 9.5))
                             .foregroundColor(isOpen ? .blue.opacity(0.8) : .secondary)
-                        if let q = quota, !q.text.isEmpty {
-                            Text(q.text)
+                            .fixedSize()
+                        if let q = quota, !q.listDisplayText.isEmpty {
+                            Spacer(minLength: 4)
+                            Text(q.listDisplayText)
                                 .font(.system(size: 9, weight: .medium))
                                 .foregroundColor(quotaColor)
                                 .lineLimit(1)
-                                .frame(maxWidth: 92, alignment: .trailing)
+                                .truncationMode(.tail)
+                                .help(q.extra.isEmpty ? q.text : "\(q.text) · \(q.extra)")
                         }
                     }
                 }
@@ -684,7 +737,7 @@ struct ContentView: View {
             )
         )
         .onAppear {
-            vm.refresh()
+            vm.loadInitial()
             if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--export-to=") }) {
                 vm.autoExportPath = String(arg.dropFirst("--export-to=".count))
             }

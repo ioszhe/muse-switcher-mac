@@ -282,6 +282,9 @@ final class WebDownloadManager: NSObject, WKDownloadDelegate, WKScriptMessageHan
 (function() {
   if (window.__museDownloadHookInstalled) return;
   window.__museDownloadHookInstalled = true;
+  var __museLocHref = '';
+  try { __museLocHref = String((window.location && window.location.href) || ''); } catch (e) {}
+  if (/^(blob:|data:|about:)/i.test(__museLocHref)) return;
 
   var activeBlobURLs = new Set();
   var origCreateObjectURL = URL.createObjectURL ? URL.createObjectURL.bind(URL) : null;
@@ -388,7 +391,7 @@ final class WebDownloadManager: NSObject, WKDownloadDelegate, WKScriptMessageHan
     var hasDownload = a.hasAttribute('download');
     var downloadName = hasDownload ? (a.getAttribute('download') || '') : '';
 
-    if (rawHref.indexOf('blob:') === 0 || rawHref.indexOf('data:') === 0) {
+    if (hasDownload && (rawHref.indexOf('blob:') === 0 || rawHref.indexOf('data:') === 0)) {
       streamUrlToNative(rawHref, downloadName);
       return true;
     }
@@ -507,7 +510,7 @@ final class WebDownloadManager: NSObject, WKDownloadDelegate, WKScriptMessageHan
         } else {
             isAttachment = false
         }
-        if isAttachment || !navigationResponse.canShowMIMEType {
+        if isAttachment || (navigationResponse.isForMainFrame && !navigationResponse.canShowMIMEType) {
             decisionHandler(.download)
             return
         }
