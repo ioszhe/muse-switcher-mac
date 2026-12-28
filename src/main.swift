@@ -204,33 +204,62 @@ class VM: ObservableObject {
     }
 
     func refreshQuotas() {
-        Backend.shared.call("refresh_quotas") { [weak self] res in
-            guard let self = self else { return }
-            if case .success(let obj) = res {
-                self.applyQuotas(obj["quotas"] as? [String: Any] ?? [:])
-                self.status = "额度已刷新（\(obj["updated"] as? Int ?? 0) 个账号）"
+        let liveSessions = BrowserPool.shared.sessions.values.filter { !$0.isBlank }
+        let runBackend = { [weak self] in
+            Backend.shared.call("refresh_quotas") { [weak self] res in
+                guard let self = self else { return }
+                if case .success(let obj) = res {
+                    self.applyQuotas(obj["quotas"] as? [String: Any] ?? [:])
+                    self.status = "额度已刷新（\(obj["updated"] as? Int ?? 0) 个账号）"
+                }
             }
+        }
+        guard !liveSessions.isEmpty else {
+            runBackend()
+            return
+        }
+        let group = DispatchGroup()
+        for s in liveSessions {
+            group.enter()
+            s.autoPersistCookiesOnly { group.leave() }
+        }
+        group.notify(queue: .main) {
+            runBackend()
         }
     }
 
     func refreshQuota(email: String) {
         busy = true
         status = "正在获取额度: \(email)..."
-        Backend.shared.call("quota", ["email": email]) { [weak self] res in
-            guard let self = self else { return }
-            self.handle(res, okMsg: { obj in
-                let q = (obj["quota"] as? [String: Any])
-                return q?["ok"] as? Bool == true ? "额度已刷新" : "额度获取失败: \(q?["error"] as? String ?? "未知错误")"
-            })
+        let runBackend = { [weak self] in
+            Backend.shared.call("quota", ["email": email]) { [weak self] res in
+                guard let self = self else { return }
+                self.handle(res, okMsg: { obj in
+                    let q = (obj["quota"] as? [String: Any])
+                    return q?["ok"] as? Bool == true ? "额度已刷新" : "额度获取失败: \(q?["error"] as? String ?? "未知错误")"
+                })
+            }
+        }
+        if let s = BrowserPool.shared.session(for: email), !s.isBlank {
+            s.autoPersistCookiesOnly { runBackend() }
+        } else {
+            runBackend()
         }
     }
 
     func syncQuotaSilently(email: String) {
-        Backend.shared.call("quota", ["email": email]) { [weak self] res in
-            guard let self = self else { return }
-            if case .success(let obj) = res, let q = obj["quotas"] as? [String: Any] {
-                self.applyQuotas(q)
+        let runBackend = { [weak self] in
+            Backend.shared.call("quota", ["email": email]) { [weak self] res in
+                guard let self = self else { return }
+                if case .success(let obj) = res, let q = obj["quotas"] as? [String: Any] {
+                    self.applyQuotas(q)
+                }
             }
+        }
+        if let s = BrowserPool.shared.session(for: email), !s.isBlank {
+            s.autoPersistCookiesOnly { runBackend() }
+        } else {
+            runBackend()
         }
     }
 
@@ -290,7 +319,7 @@ class VM: ObservableObject {
         }
     }
 
-    func openInternal() {
+    func openInternal(initialURL: String? = nil) {
         guard let email = selected, !busy else { return }
         guard let acc = accounts.first(where: { $0.email == email }) else { return }
         if acc.type == "blank" {
@@ -317,6 +346,7 @@ class VM: ObservableObject {
         let runtimePath = AppPaths.ensureRuntimeCookie(email: email, sourcePath: acc.secret)
         BrowserPool.shared.open(
             email: email, cookiePath: runtimePath ?? acc.secret,
+            initialURL: initialURL,
             onDone: { [weak self] ok in
                 guard let self = self else { return }
                 self.busy = false
@@ -354,15 +384,32 @@ class VM: ObservableObject {
         )
     }
 
-    func openInEgo() {
-        guard let email = selected, !busy else { return }
+    private func flushLiveCookies(email: String, completion: @escaping () -> Void) {
+        guard let s = BrowserPool.shared.session(for: email) else {
+            completion()
+            return
+        }
+        s.exportCookies { cookies in
+            if !cookies.isEmpty {
+                let dest = AppPaths.runtimeCookiePath(email)
+                try? FileManager.default.createDirectory(at: AppPaths.runtimeCookieDir, withIntermediateDirectories: true)
+                try? IsolatedCookie.serialize(cookies).write(to: dest, atomically: true, encoding: .utf8)
+            }
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
+    func openInEgo(email: String? = nil) {
+        guard let targetEmail = email ?? selected, !busy else { return }
         busy = true
-        status = "正在将当前 Cookie 注入 ego 并打开 muse.ai: \(email)..."
-        Backend.shared.call("open", ["email": email]) { [weak self] res in
-            self?.handle(res, okMsg: { obj in
-                let ok = obj["loginOk"] as? Bool ?? false
-                return ok ? "当前 Cookie 已注入 ego · muse.ai 已登录" : "当前 Cookie 已注入 ego · 未检测到登录态"
-            })
+        status = "正在将最新 Cookie 与设备 ID 同步至 ego lite: \(targetEmail)..."
+        flushLiveCookies(email: targetEmail) { [weak self] in
+            Backend.shared.call("open", ["email": targetEmail]) { [weak self] res in
+                self?.handle(res, okMsg: { obj in
+                    let ok = obj["loginOk"] as? Bool ?? false
+                    return ok ? "当前 Cookie 已注入 ego · muse.ai 已登录" : "当前 Cookie 已注入 ego · 未检测到登录态"
+                })
+            }
         }
     }
 
@@ -477,6 +524,248 @@ class VM: ObservableObject {
         guard let email = selected, !busy else { return }
         Backend.shared.call("rename", ["email": email, "name": name]) { [weak self] res in
             self?.handle(res, okMsg: { _ in name.isEmpty ? "已清除备注名" : "已改名为 \(name)" })
+        }
+    }
+
+    func promoteBlank(oldEmail: String, newEmail: String, customName: String,
+                      completion: ((Bool, String?) -> Void)? = nil) {
+        let trimmedEmail = newEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty else {
+            completion?(false, "邮箱 / 账号标识不能为空")
+            return
+        }
+        guard !accounts.contains(where: { $0.email != oldEmail && $0.email.caseInsensitiveCompare(trimmedEmail) == .orderedSame }) else {
+            completion?(false, "邮箱已存在：\(trimmedEmail)")
+            return
+        }
+        guard !busy else {
+            completion?(false, "当前正在执行其他操作，请稍候")
+            return
+        }
+        busy = true
+        status = "正在转为正式账号: \(trimmedEmail)..."
+
+        let finishPromote: ([IsolatedCookie], String?, String?, Bool) -> Void = { [weak self] cookies, lsJSON, resumeURL, wasOpen in
+            guard let self = self else { return }
+            let srcURL = AppPaths.sourceCookiePath(trimmedEmail)
+            let rtURL = AppPaths.runtimeCookiePath(trimmedEmail)
+            let serialized = IsolatedCookie.serialize(cookies)
+            do {
+                try FileManager.default.createDirectory(at: AppPaths.cookiesDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: AppPaths.runtimeCookieDir, withIntermediateDirectories: true)
+                try serialized.write(to: srcURL, atomically: true, encoding: .utf8)
+                try serialized.write(to: rtURL, atomically: true, encoding: .utf8)
+                if let ls = lsJSON, !ls.isEmpty, ls != "{}" {
+                    let wd = AppPaths.webDataDir(trimmedEmail)
+                    try FileManager.default.createDirectory(at: wd, withIntermediateDirectories: true)
+                    try ls.write(to: wd.appendingPathComponent("localStorage.json"), atomically: true, encoding: .utf8)
+                }
+            } catch {
+                self.busy = false
+                self.status = "写入 Cookie 文件失败: \(error.localizedDescription)"
+                completion?(false, self.status)
+                return
+            }
+
+            let args: [String: Any] = [
+                "oldEmail": oldEmail,
+                "newEmail": trimmedEmail,
+                "secret": srcURL.path,
+                "name": trimmedName
+            ]
+            Backend.shared.call("promote_blank", args) { [weak self] res in
+                guard let self = self else { return }
+                self.busy = false
+                switch res {
+                case .success(let obj):
+                    let ok = obj["ok"] as? Bool ?? false
+                    if ok {
+                        BrowserPool.shared.release(oldEmail, persist: false)
+                        if let list = obj["accounts"] as? [[String: Any]] {
+                            self.applyAccounts(list)
+                        }
+                        self.selected = trimmedEmail
+                        self.activeSessionKey = nil
+                        self.cookieRevision += 1
+                        self.status = "已转为正式账号 \(trimmedEmail)（\(cookies.count) 条 Cookie）"
+                        completion?(true, nil)
+                        if wasOpen {
+                            self.openInternal(initialURL: resumeURL)
+                        }
+                    } else {
+                        let msg = obj["error"] as? String ?? "未知错误"
+                        self.status = "转换失败: \(msg)"
+                        completion?(false, msg)
+                    }
+                case .failure(let e):
+                    self.status = "转换失败: \(e.localizedDescription)"
+                    completion?(false, e.localizedDescription)
+                }
+            }
+        }
+
+        if let session = BrowserPool.shared.session(for: oldEmail) {
+            let cur = session.currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resume = (cur.hasPrefix("http://") || cur.hasPrefix("https://")) ? cur : nil
+            session.exportCookies { cookies in
+                session.captureLocalStorageIfMuse { lsJSON in
+                    finishPromote(cookies, lsJSON, resume, true)
+                }
+            }
+        } else {
+            finishPromote([], nil, nil, false)
+        }
+    }
+
+    func renameEmail(oldEmail: String, newEmail: String,
+                     completion: ((Bool, String?) -> Void)? = nil) {
+        let trimmed = newEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion?(false, "邮箱 / 账号标识不能为空")
+            return
+        }
+        if oldEmail == trimmed {
+            completion?(true, nil)
+            return
+        }
+        guard !accounts.contains(where: { $0.email != oldEmail && $0.email.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
+            completion?(false, "邮箱已存在：\(trimmed)")
+            return
+        }
+        guard let acc = accounts.first(where: { $0.email == oldEmail }) else {
+            completion?(false, "账号不存在")
+            return
+        }
+        guard !busy else {
+            completion?(false, "当前正在执行其他操作，请稍候")
+            return
+        }
+        busy = true
+        status = "正在修改邮箱: \(trimmed)..."
+
+        let finishRename: ([IsolatedCookie]?, String?, String?, Bool) -> Void = { [weak self] liveCookies, lsJSON, resumeURL, wasOpen in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            var newSecret = acc.secret
+
+            if acc.type == "cookie" {
+                let cookiesDirStd = AppPaths.cookiesDir.standardizedFileURL.path
+                let oldSecretStd = URL(fileURLWithPath: acc.secret).standardizedFileURL.path
+                let isManagedSource = !acc.secret.isEmpty && oldSecretStd.hasPrefix(cookiesDirStd + "/")
+                if isManagedSource {
+                    let newSrc = AppPaths.sourceCookiePath(trimmed)
+                    do {
+                        try fm.createDirectory(at: AppPaths.cookiesDir, withIntermediateDirectories: true)
+                        if let live = liveCookies, !live.isEmpty {
+                            try IsolatedCookie.serialize(live).write(to: newSrc, atomically: true, encoding: .utf8)
+                        } else if fm.fileExists(atPath: acc.secret) {
+                            if newSrc.standardizedFileURL.path != oldSecretStd {
+                                if fm.fileExists(atPath: newSrc.path) { try? fm.removeItem(at: newSrc) }
+                                try fm.copyItem(at: URL(fileURLWithPath: acc.secret), to: newSrc)
+                            }
+                        } else {
+                            try "[]".write(to: newSrc, atomically: true, encoding: .utf8)
+                        }
+                        if newSrc.standardizedFileURL.path != oldSecretStd {
+                            try? fm.removeItem(atPath: acc.secret)
+                        }
+                        newSecret = newSrc.path
+                    } catch {
+                        self.busy = false
+                        self.status = "迁移源文件失败: \(error.localizedDescription)"
+                        completion?(false, self.status)
+                        return
+                    }
+                }
+
+                let oldRt = AppPaths.runtimeCookiePath(oldEmail)
+                let newRt = AppPaths.runtimeCookiePath(trimmed)
+                try? fm.createDirectory(at: AppPaths.runtimeCookieDir, withIntermediateDirectories: true)
+                if let live = liveCookies, !live.isEmpty {
+                    try? IsolatedCookie.serialize(live).write(to: newRt, atomically: true, encoding: .utf8)
+                } else if fm.fileExists(atPath: oldRt.path) {
+                    if oldRt.standardizedFileURL.path != newRt.standardizedFileURL.path {
+                        if fm.fileExists(atPath: newRt.path) { try? fm.removeItem(at: newRt) }
+                        try? fm.copyItem(at: oldRt, to: newRt)
+                    }
+                } else if !newSecret.isEmpty && fm.fileExists(atPath: newSecret) {
+                    try? String(contentsOfFile: newSecret, encoding: .utf8).write(to: newRt, atomically: true, encoding: .utf8)
+                }
+                if oldRt.standardizedFileURL.path != newRt.standardizedFileURL.path {
+                    try? fm.removeItem(at: oldRt)
+                }
+            }
+
+            let oldWd = AppPaths.webDataDir(oldEmail)
+            let newWd = AppPaths.webDataDir(trimmed)
+            if let ls = lsJSON, !ls.isEmpty, ls != "{}" {
+                try? fm.createDirectory(at: newWd, withIntermediateDirectories: true)
+                try? ls.write(to: newWd.appendingPathComponent("localStorage.json"), atomically: true, encoding: .utf8)
+            } else {
+                let oldLs = oldWd.appendingPathComponent("localStorage.json")
+                let newLs = newWd.appendingPathComponent("localStorage.json")
+                if fm.fileExists(atPath: oldLs.path) && oldLs.standardizedFileURL.path != newLs.standardizedFileURL.path {
+                    try? fm.createDirectory(at: newWd, withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: newLs.path) { try? fm.removeItem(at: newLs) }
+                    try? fm.copyItem(at: oldLs, to: newLs)
+                }
+            }
+            if oldWd.standardizedFileURL.path != newWd.standardizedFileURL.path {
+                try? fm.removeItem(at: oldWd)
+            }
+
+            Backend.shared.call("rename_email", [
+                "oldEmail": oldEmail,
+                "newEmail": trimmed,
+                "secret": newSecret
+            ]) { [weak self] res in
+                guard let self = self else { return }
+                self.busy = false
+                switch res {
+                case .success(let obj):
+                    let ok = obj["ok"] as? Bool ?? false
+                    if ok {
+                        if wasOpen {
+                            BrowserPool.shared.release(oldEmail, persist: false)
+                        }
+                        BrowserPool.removeStoreData(for: oldEmail)
+                        if let list = obj["accounts"] as? [[String: Any]] {
+                            self.applyAccounts(list)
+                        }
+                        if let q = obj["quotas"] as? [String: Any] {
+                            self.applyQuotas(q)
+                        }
+                        self.selected = trimmed
+                        if self.activeSessionKey == oldEmail { self.activeSessionKey = nil }
+                        self.cookieRevision += 1
+                        self.status = "已将邮箱修改为 \(trimmed)"
+                        completion?(true, nil)
+                        if wasOpen && acc.type == "cookie" {
+                            self.openInternal(initialURL: resumeURL)
+                        }
+                    } else {
+                        let msg = obj["error"] as? String ?? "未知错误"
+                        self.status = "修改邮箱失败: \(msg)"
+                        completion?(false, msg)
+                    }
+                case .failure(let e):
+                    self.status = "修改邮箱失败: \(e.localizedDescription)"
+                    completion?(false, e.localizedDescription)
+                }
+            }
+        }
+
+        if let session = BrowserPool.shared.session(for: oldEmail) {
+            let cur = session.currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resume = (cur.hasPrefix("http://") || cur.hasPrefix("https://")) ? cur : nil
+            session.exportCookies { cookies in
+                session.captureLocalStorageIfMuse { lsJSON in
+                    finishRename(cookies, lsJSON, resume, true)
+                }
+            }
+        } else {
+            finishRename(nil, nil, nil, false)
         }
     }
 
@@ -678,6 +967,8 @@ struct ContentView: View {
     @State private var nameDraft = ""
     @State private var deleteTarget: Account?
     @State private var resetTarget: Account?
+    @State private var promoteTarget: Account?
+    @State private var changeEmailTarget: Account?
     @State private var searchText = ""
 
     var body: some View {
@@ -779,6 +1070,12 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showProfilePicker) {
             ProfilePickerView(vm: vm)
+        }
+        .sheet(item: $promoteTarget) { acc in
+            PromoteBlankView(vm: vm, account: acc)
+        }
+        .sheet(item: $changeEmailTarget) { acc in
+            ChangeEmailView(vm: vm, account: acc)
         }
         .alert("确认清空重登", isPresented: Binding(
             get: { resetTarget != nil },
@@ -909,13 +1206,13 @@ struct ContentView: View {
                                 selectAccount()
                                 vm.openInternal()
                             }
-                            if acc.type == "cookie" {
-                                if vm.canInjectEgo {
-                                    Button("当前 Cookie 注入 ego") {
-                                        selectAccount()
-                                        vm.openInEgo()
-                                    }
+                            if acc.type == "cookie" || acc.type == "profile" {
+                                Button("当前 Cookie 注入 ego") {
+                                    selectAccount()
+                                    vm.openInEgo(email: acc.email)
                                 }
+                            }
+                            if acc.type == "cookie" {
                                 Divider()
                                 Button("清空重登") {
                                     selectAccount()
@@ -927,11 +1224,27 @@ struct ContentView: View {
                                 Button("导出 Cookie 文件") {
                                     exportCookieFile(email: acc.email, session: pool.session(for: acc.email))
                                 }
+                            } else if acc.type == "blank" {
+                                Button("改邮箱并转正式账号") {
+                                    selectAccount()
+                                    promoteTarget = acc
+                                }
+                                if pool.session(for: acc.email) != nil {
+                                    Button("导出 Cookie 文件") {
+                                        exportCookieFile(email: acc.email, session: pool.session(for: acc.email))
+                                    }
+                                }
                             }
                             Divider()
                             Button("修改备注名") {
                                 selectAccount()
                                 withAnimation { sidebarVisible = true }
+                            }
+                            if acc.type != "blank" {
+                                Button("修改邮箱") {
+                                    selectAccount()
+                                    changeEmailTarget = acc
+                                }
                             }
                             Button("删除账号", role: .destructive) {
                                 deleteTarget = acc
@@ -987,6 +1300,11 @@ struct ContentView: View {
                     session: s,
                     title: key.hasPrefix("__blank_") ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key),
                     onExport: { exportCookieFile(email: key, session: s) },
+                    onPromote: {
+                        if let acc = vm.accounts.first(where: { $0.email == key }) {
+                            promoteTarget = acc
+                        }
+                    },
                     onRelease: { pool.release(key); vm.activeSessionKey = nil },
                     onStatus: { vm.status = $0 }
                 )
@@ -1053,7 +1371,14 @@ struct ContentView: View {
                         }
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("邮箱").font(.system(size: 10)).foregroundColor(.secondary)
+                        HStack(spacing: 5) {
+                            Text("邮箱").font(.system(size: 10)).foregroundColor(.secondary)
+                            Spacer(minLength: 2)
+                            if acc.type != "blank" {
+                                Button("改邮箱") { changeEmailTarget = acc }
+                                    .pillButton().fixedSize()
+                            }
+                        }
                         Text(acc.type == "blank" ? "空白页（无邮箱）" : acc.email)
                             .font(.system(size: 11)).textSelection(.enabled)
                             .lineLimit(1).truncationMode(.middle)
@@ -1139,6 +1464,21 @@ struct ContentView: View {
                             Text("导出 Cookie 文件").frame(maxWidth: .infinity)
                         }
                         .pillButton()
+                    } else if acc.type == "blank" {
+                        Button {
+                            promoteTarget = acc
+                        } label: {
+                            Text("改邮箱并转正式账号").frame(maxWidth: .infinity)
+                        }
+                        .pillButton(primary: true)
+                        if pool.session(for: acc.email) != nil {
+                            Button {
+                                exportCookieFile(email: acc.email, session: pool.session(for: acc.email))
+                            } label: {
+                                Text("导出 Cookie 文件").frame(maxWidth: .infinity)
+                            }
+                            .pillButton()
+                        }
                     }
                     Button {
                         deleteTarget = acc
@@ -1286,11 +1626,140 @@ struct ProfilePickerView: View {
     }
 }
 
+struct PromoteBlankView: View {
+    @ObservedObject var vm: VM
+    let account: Account
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var emailDraft = ""
+    @State private var nameDraft = ""
+    @State private var errorMsg: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("改邮箱并转为正式账号")
+                .font(.system(size: 13.5, weight: .semibold))
+            Text("将当前空白隔离页的 Cookie 与 localStorage（muse.ai）保存为正式持久化账号，后续自动落盘到 data/cookies/ 与 data/runtime_cookies/。")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("邮箱 / 账号标识").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("例如 user@example.com", text: $emailDraft)
+                    .softField()
+                    .onSubmit { submit() }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("备注名（可选，留空显示邮箱）").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("可选备注名", text: $nameDraft)
+                    .softField()
+                    .onSubmit { submit() }
+            }
+
+            if let err = errorMsg {
+                Text(err)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+            }
+
+            Spacer(minLength: 2)
+
+            HStack(spacing: 6) {
+                Spacer()
+                Button("取消") { presentationMode.wrappedValue.dismiss() }
+                    .pillButton()
+                Button("保存并转正式账号") { submit() }
+                    .pillButton(primary: true)
+                    .disabled(emailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.busy)
+            }
+        }
+        .padding(16)
+        .frame(width: 360, height: 240)
+        .onAppear {
+            if !account.name.isEmpty && !account.name.hasPrefix("空白页 ") {
+                nameDraft = account.name
+            }
+        }
+    }
+
+    private func submit() {
+        errorMsg = nil
+        vm.promoteBlank(oldEmail: account.email, newEmail: emailDraft, customName: nameDraft) { ok, err in
+            if ok {
+                presentationMode.wrappedValue.dismiss()
+            } else {
+                errorMsg = err ?? "转换失败"
+            }
+        }
+    }
+}
+
+struct ChangeEmailView: View {
+    @ObservedObject var vm: VM
+    let account: Account
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var emailDraft = ""
+    @State private var errorMsg: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("修改邮箱（账号标识）")
+                .font(.system(size: 13.5, weight: .semibold))
+            Text("将同步迁移该账号的运行态 Cookie、localStorage 与额度缓存；若源文件位于 data/cookies/ 下也会一并改名（外部导入路径保持不变）。")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("新邮箱 / 账号标识").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("例如 user@example.com", text: $emailDraft)
+                    .softField()
+                    .onSubmit { submit() }
+            }
+
+            if let err = errorMsg {
+                Text(err)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+            }
+
+            Spacer(minLength: 2)
+
+            HStack(spacing: 6) {
+                Spacer()
+                Button("取消") { presentationMode.wrappedValue.dismiss() }
+                    .pillButton()
+                Button("保存") { submit() }
+                    .pillButton(primary: true)
+                    .disabled(emailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.busy)
+            }
+        }
+        .padding(16)
+        .frame(width: 360, height: 200)
+        .onAppear {
+            emailDraft = account.email
+        }
+    }
+
+    private func submit() {
+        errorMsg = nil
+        vm.renameEmail(oldEmail: account.email, newEmail: emailDraft) { ok, err in
+            if ok {
+                presentationMode.wrappedValue.dismiss()
+            } else {
+                errorMsg = err ?? "修改失败"
+            }
+        }
+    }
+}
+
 // MARK: - 内置页顶部工具栏（实时显示当前链接 + 支持前进/后退/复制/跳转）
 struct SessionToolbarView: View {
     @ObservedObject var session: BrowserSession
     let title: String
     let onExport: () -> Void
+    let onPromote: () -> Void
     let onRelease: () -> Void
     let onStatus: (String) -> Void
 
@@ -1350,11 +1819,14 @@ struct SessionToolbarView: View {
                 .help("复制当前链接")
             }
 
-            if !session.isBlank {
-                Button("导出 Cookie") { onExport() }
-                    .pillButton()
+            if session.isBlank {
+                Button("转正式账号") { onPromote() }
+                    .pillButton(primary: true)
                     .fixedSize()
             }
+            Button("导出 Cookie") { onExport() }
+                .pillButton()
+                .fixedSize()
             Button {
                 session.reload()
             } label: {

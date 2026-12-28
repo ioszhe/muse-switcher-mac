@@ -171,6 +171,31 @@ def cmd_sync(args):
     out(r)
 
 
+def _read_device_id(email):
+    path = os.path.join(store.DATA_DIR, "webdata", _safe_key(email), "localStorage.json")
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return str(data.get("hatch:debug:device-id") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_ego_profile(acc, email):
+    if acc["type"] == "profile":
+        return acc.get("profileId") or acc["secret"], None
+    pr = ego_bridge.ensure_profile(email)
+    if not pr.get("ok"):
+        return None, pr
+    pid = pr["profile"]["id"]
+    acc["profileId"] = pid
+    return pid, None
+
+
 def cmd_open(args):
     email = args["email"]
     accs = store.load_accounts()
@@ -178,20 +203,18 @@ def cmd_open(args):
     if not acc:
         out({"ok": False, "error": "账号不存在"})
         return
-    if acc["type"] == "profile":
-        # 复用 ego 里已登录的 profile，不新建、不注入 cookie
-        pid = acc.get("profileId") or acc["secret"]
-    else:
-        pr = ego_bridge.ensure_profile(email)
-        if not pr.get("ok"):
-            out(pr)
-            return
-        pid = pr["profile"]["id"]
-        acc["profileId"] = pid
+    pid, err = _resolve_ego_profile(acc, email)
+    if err:
+        out(err)
+        return
     cookies, link = None, None
     if acc["type"] == "cookie":
+        cands = store.cookie_file_candidates(email, acc.get("secret", ""))
+        if not cands:
+            out({"ok": False, "error": "找不到 cookie 文件"})
+            return
         try:
-            cookies = store.parse_cookie_file(acc["secret"])
+            cookies = store.parse_cookie_file(cands[0])
         except Exception as e:
             out({"ok": False, "error": "读取 cookie 失败: %s" % e})
             return
@@ -199,18 +222,14 @@ def cmd_open(args):
         link = acc["secret"]
     elif acc["type"] == "oauth":
         link = MUSE_URL
-    ka = store.load_config().get("KeepAlive", 1)
-    keep = ka != 1
-    r = ego_bridge.open_account(store.space_name(email), pid, cookies=cookies, link=link, keep=keep)
+    device_id = _read_device_id(email)
+    r = ego_bridge.open_account(
+        store.space_name(email), pid,
+        cookies=cookies, link=link, keep=True,
+        device_id=device_id, keep_mode="all"
+    )
     if r.get("ok"):
         acc["lastUsed"] = int(time.time())
-        # 按 KeepAlive 淘汰
-        if ka != 0:
-            active = [a for a in accs if a.get("lastUsed", 0) and a.get("profileId")]
-            active.sort(key=lambda a: a["lastUsed"], reverse=True)
-            for victim in active[ka:]:
-                ego_bridge.close_space(store.space_name(victim["email"]))
-                victim["lastUsed"] = 0
         store.save_accounts(accs)
     r["accounts"] = accs
     out(r)
@@ -263,6 +282,75 @@ def cmd_rename(args):
     out({"ok": True, "accounts": accs})
 
 
+def cmd_promote_blank(args):
+    """将空白隔离页绑定邮箱并转为普通持久化 cookie 账号（保留列表顺序）。"""
+    old_email = (args.get("oldEmail") or "").strip()
+    new_email = (args.get("newEmail") or "").strip()
+    name = (args.get("name") or "").strip()[:80]
+    secret_path = (args.get("secret") or "").strip()
+    if not old_email or not new_email:
+        out({"ok": False, "error": "邮箱不能为空"})
+        return
+    accs = store.load_accounts()
+    target = next((a for a in accs if a["email"] == old_email), None)
+    if not target:
+        out({"ok": False, "error": "原空白账号不存在"})
+        return
+    if target.get("type") != "blank":
+        out({"ok": False, "error": "仅支持转换空白隔离页"})
+        return
+    if any(a["email"].lower() == new_email.lower() and a["email"] != old_email for a in accs):
+        out({"ok": False, "error": "邮箱已存在: %s" % new_email})
+        return
+    if not secret_path:
+        cookies_dir = os.path.join(store.DATA_DIR, "cookies")
+        os.makedirs(cookies_dir, exist_ok=True)
+        safe = "".join(ch if ch.isalnum() or ch in "@._-" else "_" for ch in new_email)
+        secret_path = os.path.join(cookies_dir, safe + ".txt")
+    if not os.path.exists(secret_path):
+        os.makedirs(os.path.dirname(secret_path), exist_ok=True)
+        with open(secret_path, "w", encoding="utf-8") as f:
+            f.write("[]")
+    target["email"] = new_email
+    target["type"] = "cookie"
+    target["secret"] = secret_path
+    target["profileId"] = ""
+    target["lastUsed"] = int(time.time())
+    if name:
+        target["name"] = name
+    elif (target.get("name") or "").startswith("空白页 "):
+        target.pop("name", None)
+    store.save_accounts(accs)
+    out({"ok": True, "accounts": accs, "email": new_email, "secret": secret_path})
+
+
+def cmd_rename_email(args):
+    """修改已有账号的邮箱（账号标识），并同步迁移额度缓存 key。"""
+    old_email = (args.get("oldEmail") or "").strip()
+    new_email = (args.get("newEmail") or "").strip()
+    secret_path = (args.get("secret") or "").strip()
+    if not old_email or not new_email:
+        out({"ok": False, "error": "邮箱不能为空"})
+        return
+    accs = store.load_accounts()
+    target = next((a for a in accs if a["email"] == old_email), None)
+    if not target:
+        out({"ok": False, "error": "账号不存在"})
+        return
+    if any(a["email"].lower() == new_email.lower() and a["email"] != old_email for a in accs):
+        out({"ok": False, "error": "邮箱已存在: %s" % new_email})
+        return
+    target["email"] = new_email
+    if secret_path:
+        target["secret"] = secret_path
+    store.save_accounts(accs)
+    cached = quota.load_cached()
+    if old_email in cached and old_email != new_email:
+        cached[new_email] = cached.pop(old_email)
+        quota.save_cached(cached)
+    out({"ok": True, "accounts": accs, "quotas": cached, "email": new_email})
+
+
 def cmd_quota(args):
     """刷新单个账号额度并写缓存。"""
     email = args.get("email")
@@ -272,7 +360,7 @@ def cmd_quota(args):
         out({"ok": False, "error": "账号无 cookie 文件"})
         return
     cached = quota.load_cached()
-    res = quota.fetch_quota(acc.get("secret", ""))
+    res = quota.fetch_quota_for_account(email, acc.get("secret", ""))
     if res.get("ok"):
         cached[email] = res
         quota.save_cached(cached)
@@ -301,7 +389,7 @@ COMMANDS = {
     "set_ka": cmd_set_ka, "list_profiles": cmd_list_profiles,
     "sync_profiles": cmd_sync_profiles, "sync": cmd_sync, "open": cmd_open,
     "close_all": cmd_close_all, "space_name": cmd_space_name, "touch": cmd_touch,
-    "rename": cmd_rename, "add_blank": cmd_add_blank,
+    "rename": cmd_rename, "rename_email": cmd_rename_email, "promote_blank": cmd_promote_blank, "add_blank": cmd_add_blank,
     "quota": cmd_quota, "refresh_quotas": cmd_refresh_quotas,
     "reorder": cmd_reorder,
 }

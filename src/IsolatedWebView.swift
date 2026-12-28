@@ -90,6 +90,18 @@ enum AppPaths {
             .appendingPathComponent(safeKey(email), isDirectory: true)
     }
 
+    // 原始导出 cookie 目录（与 cookie_export.py 一致，保留 @._-）
+    static var cookiesDir: URL {
+        dataDir.appendingPathComponent("cookies", isDirectory: true)
+    }
+
+    static func sourceCookiePath(_ email: String) -> URL {
+        let safe = email.map { ch in
+            (ch.isLetter || ch.isNumber || ch == "@" || ch == "." || ch == "_" || ch == "-") ? ch : "_"
+        }.reduce("") { $0 + String($1) }
+        return cookiesDir.appendingPathComponent("\(safe).txt")
+    }
+
     // 隔离页运行态 cookie 单独存放，不回写导入的源文件
     static var runtimeCookieDir: URL {
         dataDir.appendingPathComponent("runtime_cookies", isDirectory: true)
@@ -1357,6 +1369,23 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         }
     }
 
+    func captureLocalStorageIfMuse(completion: @escaping (String?) -> Void) {
+        let host = webView.url?.host?.lowercased() ?? ""
+        guard host.contains("muse.ai") else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        webView.evaluateJavaScript("JSON.stringify(Object.fromEntries(Object.entries(localStorage)))") { res, _ in
+            let valid: String?
+            if let json = res as? String, !json.isEmpty, json != "{}" {
+                valid = json
+            } else {
+                valid = nil
+            }
+            DispatchQueue.main.async { completion(valid) }
+        }
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if let u = webView.url?.absoluteString, !u.isEmpty {
             DispatchQueue.main.async { self.currentURL = u }
@@ -1488,6 +1517,18 @@ final class BrowserPool: ObservableObject {
         sessions.removeValue(forKey: email)?.stop(persist: persist)
     }
 
+    // 避免调用 WKWebsiteDataStore.remove(forIdentifier:)（macOS 15 WebKit 20621 下会在 WebsiteDataStoreIO 触发 WTF::RunLoop::dispatch 空指针崩溃）
+    static func removeStoreData(for email: String) {
+        DispatchQueue.main.async {
+            let id = BrowserSession.identifier(for: email)
+            let store = WKWebsiteDataStore(forIdentifier: id)
+            let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+            store.removeData(ofTypes: allTypes, modifiedSince: .distantPast) {
+                BrowserSession.log("\(email): cleared old store data \(id)")
+            }
+        }
+    }
+
     func resetStore(for email: String, sourceCookiePath: String?, completion: @escaping () -> Void) {
         // 先保留当前设备唯一标识 cookie（如 datr / hatch_native_auth_device / __Host-hatch_one_tap / ig_did）
         let deviceCookieNames: Set<String> = [
@@ -1553,6 +1594,7 @@ final class BrowserPool: ObservableObject {
     }
 
     func open(email: String, cookiePath: String,
+              initialURL: String? = nil,
               onDone: @escaping (Bool) -> Void,
               onError: @escaping (String) -> Void,
               onStatus: ((String) -> Void)? = nil) {
@@ -1564,7 +1606,13 @@ final class BrowserPool: ObservableObject {
         _ = s.webView
         sessions[email] = s
         s.prepare {
-            if s.webView.url == nil { s.loadMuse() }
+            if s.webView.url == nil {
+                if let u = initialURL, u.hasPrefix("http://") || u.hasPrefix("https://") {
+                    if !s.navigate(u) { s.loadMuse() }
+                } else {
+                    s.loadMuse()
+                }
+            }
         }
     }
 }

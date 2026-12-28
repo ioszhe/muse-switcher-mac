@@ -187,6 +187,22 @@ def fetch_quota(cookie_path):
     return {"ok": False, "error": "额度请求失败 (HTTP %s)" % st}
 
 
+def fetch_quota_for_account(email, secret_path=""):
+    """优先使用 runtime_cookies 中的最新登录态刷额度，失效或缺失时再回退源文件 secret。"""
+    candidates = store.cookie_file_candidates(email, secret_path)
+    if not candidates:
+        return {"ok": False, "error": "无 cookie 文件"}
+    last_res = None
+    for path in candidates:
+        res = fetch_quota(path)
+        if res.get("ok"):
+            return res
+        last_res = res
+        if res.get("error") not in ("登录态已失效", "无有效 cookie", "无有效 muse.ai cookie", "无 cookie 文件"):
+            return res
+    return last_res or {"ok": False, "error": "无 cookie 文件"}
+
+
 def refresh_all():
     accs = store.load_accounts()
     cached = load_cached()
@@ -194,7 +210,7 @@ def refresh_all():
 
     def one(item):
         email, path = item
-        return email, fetch_quota(path)
+        return email, fetch_quota_for_account(email, path)
 
     updated, failed = 0, 0
     with ThreadPoolExecutor(max_workers=4) as ex:

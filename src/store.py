@@ -52,6 +52,25 @@ def space_name(email):
     return "up_" + hashlib.md5(email.encode("utf-8")).hexdigest()[:10]
 
 
+def runtime_cookie_path(email):
+    """与 Mac 版 Swift AppPaths.runtimeCookiePath 一致的运行态 cookie 文件路径。"""
+    safe = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in (email or ""))
+    return os.path.join(DATA_DIR, "runtime_cookies", safe + ".txt")
+
+
+def cookie_file_candidates(email, secret_path=""):
+    """按优先级返回存在的 cookie 文件路径：优先 runtime_cookies（最新登录态），再回退源文件 secret。"""
+    paths = []
+    rt = runtime_cookie_path(email) if email else ""
+    for p in (rt, secret_path or ""):
+        if not p:
+            continue
+        norm = os.path.realpath(p)
+        if os.path.isfile(p) and all(os.path.realpath(x) != norm for x in paths):
+            paths.append(p)
+    return paths
+
+
 def parse_account_line(line):
     """支持四种导入格式：
        邮箱----取码链接

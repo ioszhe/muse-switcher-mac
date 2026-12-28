@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ego-browser nodejs 桥接：用独立 ego profile 上号、cookie 注入、保活淘汰。"""
+"""ego-browser nodejs 桥接：用独立 ego profile 上号、cookie 注入、保活管理。"""
 import json, subprocess
 
 EGO_BROWSER = ("/Applications/ego lite.app/Contents/Frameworks/ego Framework.framework/"
@@ -9,6 +9,41 @@ MARK = "UPLOADER_RESULT="
 
 def _j(v):
     return json.dumps(v, ensure_ascii=False)
+
+
+def _normalize_cdp_cookies(cookies):
+    """将导出的 Cookie 数组规范化为 CDP Network.setCookies 兼容参数。"""
+    out = []
+    same_site_map = {"lax": "Lax", "strict": "Strict", "none": "None"}
+    for raw in (cookies or []):
+        name = raw.get("name")
+        value = raw.get("value")
+        if not name or value is None:
+            continue
+        domain = str(raw.get("domain") or "muse.ai").strip()
+        is_host = name.startswith("__Host-")
+        path = "/" if is_host else (str(raw.get("path") or "/") or "/")
+        secure = True if is_host else bool(raw.get("secure", False))
+        item = {
+            "name": str(name),
+            "value": str(value),
+            "path": path,
+            "secure": secure,
+            "httpOnly": bool(raw.get("httpOnly", False)),
+        }
+        if is_host:
+            host = domain.lstrip(".") or "muse.ai"
+            item["url"] = "https://" + host + "/"
+        else:
+            item["domain"] = domain
+        exp = raw.get("expires")
+        if isinstance(exp, (int, float)) and exp > 0:
+            item["expires"] = float(exp)
+        ss = str(raw.get("sameSite") or "").strip().lower()
+        if ss in same_site_map:
+            item["sameSite"] = same_site_map[ss]
+        out.append(item)
+    return out
 
 
 def _run(code, timeout=120):
@@ -49,31 +84,77 @@ console.log({_j(MARK)}+JSON.stringify({{ok:true,profile:found}}));
     return _run(code)
 
 
-def open_account(space, profile_id, cookies=None, link=None, keep=False):
-    """上号：claim/create task space → 注入 cookie(可选) → 打开 muse.ai → 验证。
-    keep=True 时保留 space 跨进程存活（保活），否则关闭。"""
-    cookies = cookies or []
+def open_account(space, profile_id, cookies=None, link=None, keep=False,
+                 device_id="", keep_mode=None):
+    """上号：复用或创建隔离 task space → 注入 cookie(可选) → 打开 muse.ai → 交还用户控制。
+    keep_mode="all" 时调用 task.finish({keep: "all"})，保留标签页并交给用户。
+    """
+    cdp_cookies = _normalize_cdp_cookies(cookies)
+    final_keep = keep_mode if keep_mode is not None else ("all" if keep else "none")
     code = f"""
-var SPACE={_j(space)}, PROFILE={_j(profile_id)}, COOKIES={_j(cookies)}, LINK={_j(link or "")}, KEEP={_j(bool(keep))};
+var SPACE={_j(space)}, PROFILE={_j(profile_id)}, COOKIES={_j(cdp_cookies)}, LINK={_j(link or "")};
+var DEVICE_ID={_j(device_id or "")}, KEEP_MODE={_j(final_keep)};
 var task=null, page=null;
-try {{
-  try {{ task=await claimTaskSpace(SPACE); }}
-  catch(e) {{ task=await createTaskSpace(SPACE, {{profileId:PROFILE}}); }}
-  page=task.page("p1");
-  if (COOKIES && COOKIES.length) {{
-    await page.cdp("Network.setCookies", {{cookies:COOKIES}});
+async function safeGoto(p, targetUrl) {{
+  try {{
+    await p.goto(targetUrl, {{waitUntil: "domcontentloaded", timeout: 25000}});
+  }} catch (e) {{
+    // domcontentloaded 已提交或页面慢加载时继续，避免误判失败
   }}
-  if (LINK) {{ await page.goto(LINK); }}
-  else {{ await page.goto("https://muse.ai/"); }}
-  await page.waitForTimeout(2500);
-  var url=await page.url();
-  var loginOk=false;
-  try {{ await page.waitForSelector('loc=css:textarea', {{timeout:8000}}); loginOk=true; }} catch(e) {{}}
-  console.log({_j(MARK)}+JSON.stringify({{ok:true,url:url,loginOk:loginOk,space:SPACE}}));
-  if (!KEEP) {{ await task.finish({{keep:[]}}); }}
+}}
+try {{
+  var spaces = await listTaskSpaces();
+  var entry = spaces.find(function(s) {{ return s.name === SPACE; }});
+  if (!entry) {{
+    task = await createTaskSpace(SPACE, {{profileId: PROFILE}});
+  }} else if (entry.ownership === "user") {{
+    task = await claimTaskSpace(SPACE);
+  }} else if (entry.ownership === "agentDelegatedToUser") {{
+    task = await takeOverTaskSpace(SPACE);
+  }} else {{
+    task = await useTaskSpace(SPACE);
+  }}
+
+  var pages = await task.pages();
+  page = pages.length ? pages[0] : await task.newPage();
+  if (COOKIES && COOKIES.length) {{
+    await page.cdp("Network.setCookies", {{cookies: COOKIES}});
+  }}
+  var targetUrl = LINK || "https://muse.ai/";
+  await safeGoto(page, targetUrl);
+  await page.waitForTimeout(2000);
+  if (DEVICE_ID && (!LINK || LINK.indexOf("muse.ai") >= 0)) {{
+    try {{
+      var curOrigin = await page.evaluate(function() {{ return location.hostname || ""; }});
+      if (curOrigin.indexOf("muse.ai") >= 0) {{
+        var changed = await page.evaluate(function(args) {{
+          var cur = localStorage.getItem("hatch:debug:device-id") || "";
+          if (args.force || !cur) {{
+            localStorage.setItem("hatch:debug:device-id", args.id);
+            return true;
+          }}
+          return false;
+        }}, {{id: DEVICE_ID, force: COOKIES && COOKIES.length > 0}});
+        if (changed) {{
+          await safeGoto(page, targetUrl);
+          await page.waitForTimeout(1500);
+        }}
+      }}
+    }} catch(_) {{}}
+  }}
+  var url = "";
+  try {{ url = await page.url(); }} catch(_) {{}}
+  var loginOk = false;
+  try {{ await page.waitForSelector('loc=css:textarea', {{timeout: 6000}}); loginOk = true; }} catch(e) {{}}
+  console.log({_j(MARK)} + JSON.stringify({{ok: true, url: url, loginOk: loginOk, space: SPACE}}));
+  if (KEEP_MODE === "all") {{
+    await task.finish({{keep: "all"}});
+  }} else if (KEEP_MODE === "none") {{
+    await task.finish({{keep: []}});
+  }}
 }} catch(e) {{
-  console.log({_j(MARK)}+JSON.stringify({{ok:false,error:e.message}}));
-  if (task) {{ try {{ await task.finish({{keep:[]}}); }} catch(_) {{}} }}
+  console.log({_j(MARK)} + JSON.stringify({{ok: false, error: e.message}}));
+  if (task) {{ try {{ await task.finish({{keep: []}}); }} catch(_) {{}} }}
 }}
 """
     return _run(code, timeout=150)
