@@ -573,6 +573,25 @@ struct WebDavSyncSheet: View {
             }
 
             HStack(spacing: 8) {
+                let missingCount = vm.accounts.filter { $0.type != "blank" && $0.createdBy.isEmpty }.count
+                if missingCount > 0 {
+                    Button("将 \(missingCount) 个无来源老账号标记为本机") {
+                        guard saveCfg() else { return }
+                        working = true; isError = false; message = "正在批量标记老账号来源..."
+                        vm.backfillCreatedBy(deviceName: cfg.effectiveDeviceName) { ok, msg in
+                            working = false
+                            isError = !ok
+                            message = msg
+                        }
+                    }
+                    .disabled(working)
+                    .font(.system(size: 11))
+                    .help("将所有没有记录创建来源的老账号批量填入「\(cfg.effectiveDeviceName)」")
+                }
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
                 Button("测试连接") {
                     guard saveCfg() else { return }
                     working = true; isError = false; message = "正在测试连接..."

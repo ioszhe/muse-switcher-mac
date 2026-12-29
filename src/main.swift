@@ -984,6 +984,44 @@ class VM: ObservableObject {
         }
     }
 
+    func setCreatedBySelected(_ createdBy: String) {
+        guard let email = selected, !busy else { return }
+        let trimmed = createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
+        Backend.shared.call("set_created_by", ["email": email, "createdBy": trimmed]) { [weak self] res in
+            self?.handle(res, okMsg: { _ in trimmed.isEmpty ? "已清除创建来源" : "已将创建来源设为「\(trimmed)」" })
+        }
+    }
+
+    func backfillCreatedBy(deviceName: String, completion: ((Bool, String) -> Void)? = nil) {
+        let trimmed = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        Backend.shared.call("backfill_created_by", ["deviceName": trimmed]) { [weak self] res in
+            guard let self = self else { return }
+            switch res {
+            case .failure(let e):
+                let msg = "批量标记失败: \(e.localizedDescription)"
+                self.status = msg
+                completion?(false, msg)
+            case .success(let obj):
+                if obj["ok"] as? Bool == true {
+                    let count = obj["count"] as? Int ?? 0
+                    let dev = obj["deviceName"] as? String ?? trimmed
+                    if let arr = obj["accounts"] as? [[String: Any]] {
+                        self.applyAccounts(arr)
+                    }
+                    let msg = count > 0
+                        ? "已将 \(count) 个无来源老账号标记为「\(dev)」"
+                        : "所有账号都已有创建来源"
+                    self.status = msg
+                    completion?(true, msg)
+                } else {
+                    let msg = obj["error"] as? String ?? "批量标记失败"
+                    self.status = msg
+                    completion?(false, msg)
+                }
+            }
+        }
+    }
+
     func promoteBlank(oldEmail: String, newEmail: String, customName: String,
                       site: AccountSite = .muse, homeUrl: String = "", apps: [String] = [],
                       completion: ((Bool, String?) -> Void)? = nil) {
@@ -1379,23 +1417,37 @@ struct AccountCard: View {
                                 cardBadge(acc.mailBadgeLabel, color: AccountSite.mail.badgeColor)
                             }
                         }
-                        if acc.supportsQuota, let q = quota, !q.listDisplayText.isEmpty {
+                        if acc.type != "blank", !acc.createdBy.isEmpty {
                             Spacer(minLength: 4)
-                            Text(q.listDisplayText)
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundColor(quotaColor)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .help(q.extra.isEmpty ? q.text : "\(q.text) · \(q.extra)")
+                            HStack(spacing: 3) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 7.5))
+                                    .foregroundColor(.secondary.opacity(0.75))
+                                Text(acc.createdBy)
+                                    .font(.system(size: 8.5))
+                                    .foregroundColor(.secondary.opacity(0.85))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .help("创建来源：\(acc.createdBy)")
                         }
+                    }
+                    if acc.supportsQuota, let q = quota, !q.listDisplayText.isEmpty {
+                        Text(q.listDisplayText)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(quotaColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(q.extra.isEmpty ? q.text : "\(q.text) · \(q.extra)")
                     }
                 }
                 Spacer(minLength: 2)
             }
             .padding(.leading, 16)
             .padding(.trailing, 10)
+            .padding(.vertical, 6)
         }
-        .frame(height: 46)
+        .frame(minHeight: 46)
         .overlay(RoundedRectangle(cornerRadius: 10)
             .stroke(selected ? Color.blue.opacity(0.35) : Color.gray.opacity(0.14), lineWidth: 0.8))
         .contentShape(Rectangle())
@@ -1456,6 +1508,7 @@ struct ContentView: View {
     @State private var sidebarVisible = true
     @State private var hadSessions = false
     @State private var nameDraft = ""
+    @State private var createdByDraft = ""
     @State private var homeUrlDraft = ""
     @State private var deleteTarget: Account?
     @State private var resetTarget: Account?
@@ -1565,11 +1618,13 @@ struct ContentView: View {
         }
         .onChange(of: vm.selected) { _ in
             nameDraft = vm.selectedAccount?.name ?? ""
+            createdByDraft = vm.selectedAccount?.createdBy ?? ""
             homeUrlDraft = vm.selectedAccount?.homeUrl ?? ""
         }
         .onChange(of: vm.accounts) { _ in
             if let acc = vm.selectedAccount {
                 if nameDraft != acc.name { nameDraft = acc.name }
+                if createdByDraft != acc.createdBy { createdByDraft = acc.createdBy }
                 if homeUrlDraft != acc.homeUrl { homeUrlDraft = acc.homeUrl }
             }
         }
@@ -2049,11 +2104,18 @@ struct ContentView: View {
                         Text(acc.type == "blank" ? "空白页（无邮箱）" : acc.email)
                             .font(.system(size: 11)).textSelection(.enabled)
                             .lineLimit(1).truncationMode(.middle)
-                        if !acc.createdBy.isEmpty {
-                            Text("创建来源：\(acc.createdBy)")
-                                .font(.system(size: 9.5))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
+                    }
+                    if acc.type != "blank" {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("创建来源").font(.system(size: 10)).foregroundColor(.secondary)
+                            HStack(spacing: 5) {
+                                TextField("未记录（可手动填写）", text: $createdByDraft, onCommit: {
+                                    vm.setCreatedBySelected(createdByDraft)
+                                })
+                                .softField()
+                                Button("保存") { vm.setCreatedBySelected(createdByDraft) }
+                                    .pillButton()
+                            }
                         }
                     }
                     if acc.type != "blank" {

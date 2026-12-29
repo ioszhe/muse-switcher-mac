@@ -412,6 +412,43 @@ def cmd_rename(args):
     out({"ok": True, "accounts": accs})
 
 
+def cmd_set_created_by(args):
+    email = (args.get("email") or "").strip()
+    created_by = (args.get("createdBy") or "").strip()[:60]
+    if not email:
+        out({"ok": False, "error": "账号不能为空"})
+        return
+    accs = store.load_accounts()
+    target = next((a for a in accs if a["email"] == email), None)
+    if not target:
+        out({"ok": False, "error": "账号不存在"})
+        return
+    if created_by:
+        target["createdBy"] = created_by
+    else:
+        target.pop("createdBy", None)
+    target["updatedAt"] = int(time.time())
+    store.save_accounts(accs)
+    out({"ok": True, "accounts": accs, "createdBy": created_by})
+
+
+def cmd_backfill_created_by(args):
+    dev_name = (args.get("deviceName") or "").strip()[:60] or store.get_device_name()
+    accs = store.load_accounts()
+    now_ts = int(time.time())
+    count = 0
+    for a in accs:
+        if a.get("type") == "blank":
+            continue
+        if not (a.get("createdBy") or "").strip():
+            a["createdBy"] = dev_name
+            a["updatedAt"] = now_ts
+            count += 1
+    if count > 0:
+        store.save_accounts(accs)
+    out({"ok": True, "accounts": accs, "count": count, "deviceName": dev_name})
+
+
 def cmd_set_site(args):
     email = (args.get("email") or "").strip()
     site = store.normalize_site(args.get("site"))
@@ -1014,6 +1051,8 @@ def cmd_sync_merge(args):
                     existing["name"] = str(r["name"])[:80]
                 elif "name" in existing and not r.get("name"):
                     existing.pop("name", None)
+                if r.get("createdBy") and str(r["createdBy"]).strip():
+                    existing["createdBy"] = str(r["createdBy"]).strip()[:60]
                 existing["site"] = r_site
                 if r_site == "google" and isinstance(r.get("googleApps"), list):
                     existing["apps"] = store.normalize_google_apps(r.get("googleApps"))
@@ -1160,6 +1199,7 @@ COMMANDS = {
     "export_profiles": cmd_export_profiles, "open": cmd_open,
     "close_all": cmd_close_all, "space_name": cmd_space_name, "touch": cmd_touch,
     "rename": cmd_rename, "rename_email": cmd_rename_email, "set_site": cmd_set_site,
+    "set_created_by": cmd_set_created_by, "backfill_created_by": cmd_backfill_created_by,
     "duplicate": cmd_duplicate,
     "promote_blank": cmd_promote_blank, "add_blank": cmd_add_blank,
     "quota": cmd_quota, "set_quota": cmd_set_quota, "refresh_quotas": cmd_refresh_quotas,
