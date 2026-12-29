@@ -203,13 +203,273 @@ def fetch_quota_for_account(email, secret_path=""):
     return last_res or {"ok": False, "error": "无 cookie 文件"}
 
 
+_GOOGLE_AUTH_NAMES = {
+    "__Secure-1PSID", "__Secure-3PSID", "SID", "SAPISID",
+    "__Secure-1PAPISID", "OSID", "__Secure-OSID", "LSID",
+}
+
+
+class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if newurl and ("accounts.google.com/ServiceLogin" in newurl or "accounts.google.com/v3/signin" in newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _google_cookie_header(cookies):
+    pairs = []
+    for c in cookies:
+        dom = str(c.get("domain") or "").lower().lstrip(".")
+        if dom and not (dom == "google.com" or dom.endswith(".google.com") or dom == "antigravity.google" or dom.endswith(".antigravity.google")):
+            continue
+        name = c.get("name")
+        val = c.get("value")
+        if name and val is not None:
+            pairs.append("%s=%s" % (name, val))
+    return "; ".join(pairs)
+
+
+def _google_get(url, cookie_header, timeout=12):
+    opener = urllib.request.build_opener(_NoAuthRedirect())
+    req = urllib.request.Request(url, headers={
+        "Cookie": cookie_header,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Dest": "document",
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
+        ),
+    }, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.geturl(), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get("Location", "") if e.headers else ""
+        if e.code in (301, 302, 303, 307, 308) and ("accounts.google.com/ServiceLogin" in loc or "accounts.google.com/v3/signin" in loc):
+            return 401, loc, ""
+        return e.code, url, e.read().decode("utf-8", "replace")
+    except Exception as e:
+        return -1, url, str(e)
+
+
+def _strip_scripts_styles(html):
+    if not html:
+        return ""
+    cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _parse_google_tier(text):
+    if not text:
+        return ""
+    patterns = [
+        r"Google AI Ultra",
+        r"Google AI Pro",
+        r"Google AI Plus",
+        r"Gemini Advanced",
+        r"Team Premium",
+        r"Team Standard",
+        r"Workspace AI Credits",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            return m.group(0)
+    return ""
+
+
+def _parse_google_credits(text):
+    if not text:
+        return ""
+    m = re.search(r"([\d,]+)\s*(?:AI\s*)?(?:credits|积分)", text, re.IGNORECASE)
+    if m:
+        return "%s AI 积分" % m.group(1)
+    return ""
+
+
+def _parse_google_usage_text(text):
+    """仅从可见纯文本解析 Gemini / Google 用量（支持中英文「当前用量 / 每周限额」），绝不从原始 HTML/CSS 猜百分比。"""
+    if not text:
+        return None
+    cur_used = None
+    cur_reset = ""
+    week_used = None
+    week_reset = ""
+
+    m_cur_zh = re.search(r"当前用量[\s\S]{0,80}?已使用\s*(\d{1,3})\s*%", text)
+    if m_cur_zh:
+        v = int(m_cur_zh.group(1))
+        if 0 <= v <= 100:
+            cur_used = v
+    else:
+        m_cur_en = re.search(r"Current\s+usage[\s\S]{0,80}?(\d{1,3})\s*%\s*used", text, re.IGNORECASE)
+        if m_cur_en:
+            v = int(m_cur_en.group(1))
+            if 0 <= v <= 100:
+                cur_used = v
+
+    m_cur_r = re.search(r"当前用量[\s\S]{0,140}?重置时间[：:]\s*([^\n]+)", text)
+    if not m_cur_r:
+        m_cur_r = re.search(r"Current\s+usage[\s\S]{0,140}?Resets?(?:\s+at)?[：:\s]+([^\n]+)", text, re.IGNORECASE)
+    if m_cur_r:
+        cur_reset = m_cur_r.group(1).strip()[:40]
+
+    m_wk_zh = re.search(r"每周限额[\s\S]{0,80}?已使用\s*(\d{1,3})\s*%", text)
+    if m_wk_zh:
+        v = int(m_wk_zh.group(1))
+        if 0 <= v <= 100:
+            week_used = v
+    else:
+        m_wk_en = re.search(r"Weekly\s+limit[\s\S]{0,80}?(\d{1,3})\s*%\s*used", text, re.IGNORECASE)
+        if m_wk_en:
+            v = int(m_wk_en.group(1))
+            if 0 <= v <= 100:
+                week_used = v
+
+    m_wk_r = re.search(r"每周限额[\s\S]{0,140}?重置时间[：:]\s*([^\n]+)", text)
+    if not m_wk_r:
+        m_wk_r = re.search(r"Weekly\s+limit[\s\S]{0,140}?Resets?(?:\s+at)?[：:\s]+([^\n]+)", text, re.IGNORECASE)
+    if m_wk_r:
+        week_reset = m_wk_r.group(1).strip()[:40]
+
+    if cur_used is None and week_used is None:
+        return None
+    primary_used = cur_used if cur_used is not None else week_used
+    percent = max(0, 100 - primary_used)
+    parts = []
+    if cur_used is not None:
+        s = "当前已用 %d%%" % cur_used
+        if cur_reset:
+            s += "（重置 %s）" % cur_reset
+        parts.append(s)
+    if week_used is not None:
+        s = "每周已用 %d%%" % week_used
+        if week_reset:
+            s += "（重置 %s）" % week_reset
+        parts.append(s)
+    extra = ("周剩 %d%%" % max(0, 100 - week_used)) if (cur_used is not None and week_used is not None) else ""
+    return {
+        "text": "剩 %d%%" % percent,
+        "percent": percent,
+        "detail": "\n".join(parts),
+        "extra": extra,
+    }
+
+
+def fetch_google_quota(cookie_path, apps=None):
+    """只读检查 Google 登录态与可见文本中的套餐/AI 积分/用量（不从 CSS/JS 误匹配百分比，不调用内部 POST RPC）。"""
+    if not cookie_path or not os.path.isfile(cookie_path):
+        return {"ok": False, "error": "无 cookie 文件"}
+    try:
+        cookies = store.parse_cookie_file(cookie_path)
+    except Exception as e:
+        return {"ok": False, "error": "读取 cookie 失败: %s" % e}
+    if not cookies:
+        return {"ok": False, "error": "无有效 cookie"}
+    auth_cookies = [c for c in cookies if c.get("name") in _GOOGLE_AUTH_NAMES]
+    if not auth_cookies:
+        return {"ok": False, "error": "缺少有效 Google 登录 Cookie"}
+    cookie_header = _google_cookie_header(cookies)
+    if not cookie_header:
+        return {"ok": False, "error": "无有效 google.com cookie"}
+
+    app_list = store.normalize_google_apps(apps or [])
+    default_plan = " / ".join(
+        "AGY" if a == "antigravity" else "Gemini" for a in app_list
+    ) or "Google AI"
+
+    plan = ""
+    credits = ""
+    usage = None
+    login_ok = False
+    expired_hit = False
+    last_err = ""
+
+    urls = ["https://gemini.google.com/usage", "https://one.google.com/ai/activity"]
+    for u in urls:
+        st, final_url, body = _google_get(u, cookie_header)
+        if st == 401 or "accounts.google.com/ServiceLogin" in (final_url or "") or "accounts.google.com/v3/signin" in (final_url or ""):
+            expired_hit = True
+            continue
+        if st == 200:
+            login_ok = True
+            visible = _strip_scripts_styles(body)
+            if not plan:
+                plan = _parse_google_tier(visible)
+            if not credits:
+                credits = _parse_google_credits(visible)
+            if not usage:
+                usage = _parse_google_usage_text(visible)
+            if usage:
+                break
+        elif st == -1:
+            last_err = body
+
+    if not login_ok and expired_hit:
+        return {"ok": False, "error": "Google 登录态已失效"}
+    if not login_ok:
+        return {"ok": False, "error": ("请求失败: %s" % last_err) if last_err else "无法连接 Google 用量页"}
+
+    if usage:
+        return {
+            "ok": True,
+            "source": "google",
+            "plan": plan or default_plan,
+            "text": usage["text"],
+            "percent": usage["percent"],
+            "detail": usage["detail"],
+            "extra": usage["extra"] or credits,
+            "status": "OK",
+            "ts": int(time.time()),
+        }
+
+    text = credits if credits else (plan if plan else "登录有效")
+    detail = "点「Gemini用量」或「刷额度」通过内置页读取实时百分比"
+    return {
+        "ok": True,
+        "source": "google",
+        "plan": plan or default_plan,
+        "text": text,
+        "percent": None,
+        "detail": detail,
+        "extra": credits if (credits and credits != text) else "",
+        "status": "OK",
+        "ts": int(time.time()),
+    }
+
+
+def fetch_google_quota_for_account(email, secret_path="", apps=None):
+    candidates = store.cookie_file_candidates(email, secret_path)
+    if not candidates:
+        return {"ok": False, "error": "无 cookie 文件"}
+    last_res = None
+    for path in candidates:
+        res = fetch_google_quota(path, apps=apps)
+        if res.get("ok"):
+            return res
+        last_res = res
+        if res.get("error") not in ("Google 登录态已失效", "缺少有效 Google 登录 Cookie", "无有效 cookie", "无有效 google.com cookie", "无 cookie 文件"):
+            return res
+    return last_res or {"ok": False, "error": "无 cookie 文件"}
+
+
 def refresh_all():
     accs = store.load_accounts()
     cached = load_cached()
-    targets = [(a["email"], a.get("secret", "")) for a in accs if a.get("type") == "cookie"]
+    targets = [
+        (a["email"], a.get("secret", ""), store.effective_site(a), store.infer_google_apps(a))
+        for a in accs
+        if a.get("type") == "cookie" and store.effective_site(a) in ("muse", "google")
+    ]
 
     def one(item):
-        email, path = item
+        email, path, site, apps = item
+        if site == "google":
+            return email, fetch_google_quota_for_account(email, path, apps=apps)
         return email, fetch_quota_for_account(email, path)
 
     updated, failed = 0, 0

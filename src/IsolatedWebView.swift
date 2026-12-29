@@ -141,7 +141,7 @@ enum AppPaths {
 }
 
 // MARK: - Cookie 文件解析（与 data/cookies/*.txt 同格式）
-struct IsolatedCookie {
+struct IsolatedCookie: Identifiable, Equatable {
     let name: String
     let value: String
     let domain: String
@@ -151,30 +151,155 @@ struct IsolatedCookie {
     let httpOnly: Bool
     let sameSite: String?
 
-    static func load(path: String) -> [IsolatedCookie] {
-        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    var id: String { "\(domain)|\(path)|\(name)" }
+
+    var normalizedDomain: String {
+        let d = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return d.hasPrefix(".") ? String(d.dropFirst()) : d
+    }
+
+    var isExpired: Bool {
+        expires > 0 && expires < Date().timeIntervalSince1970
+    }
+
+    static func normalizeDomainPatterns(_ raw: String) -> [String] {
+        let seps = CharacterSet(charactersIn: ",，;； \t\r\n")
+        var result: [String] = []
+        var seen = Set<String>()
+        for piece in raw.components(separatedBy: seps) {
+            var s = piece.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !s.isEmpty else { continue }
+            if s == "*" || s == "all" || s == "全部" {
+                return ["*"]
+            }
+            if s.contains("://"), let url = URL(string: s), let host = url.host?.lowercased() {
+                s = host
+            } else {
+                if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
+                if let q = s.firstIndex(of: "?") { s = String(s[..<q]) }
+                if let hash = s.firstIndex(of: "#") { s = String(s[..<hash]) }
+                if let colon = s.firstIndex(of: ":") { s = String(s[..<colon]) }
+            }
+            while s.hasPrefix(".") { s.removeFirst() }
+            guard !s.isEmpty, !seen.contains(s) else { continue }
+            seen.insert(s)
+            result.append(s)
+        }
+        return result
+    }
+
+    static func matchesDomain(_ domain: String, patterns: [String]) -> Bool {
+        if patterns.isEmpty || patterns.contains("*") { return true }
+        var host = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while host.hasPrefix(".") { host.removeFirst() }
+        for rawP in patterns {
+            var p = rawP.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if p == "*" { return true }
+            while p.hasPrefix(".") { p.removeFirst() }
+            guard !p.isEmpty else { continue }
+            if p.contains(".") {
+                if host == p || host.hasSuffix("." + p) { return true }
+            } else {
+                if host.contains(p) { return true }
+            }
+        }
+        return false
+    }
+
+    static func parseJSON(_ raw: String, defaultDomain: String = "muse.ai", skipExpired: Bool = true) -> [IsolatedCookie]? {
         let ns = raw as NSString
         let loc = ns.range(of: "[").location
         guard loc != NSNotFound,
               let data = ns.substring(from: loc).data(using: .utf8),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return nil
+        }
         let now = Date().timeIntervalSince1970
+        let fallback = defaultDomain.trimmingCharacters(in: .whitespacesAndNewlines)
         return arr.compactMap { d in
-            guard let name = d["name"] as? String,
-                  let value = d["value"] as? String else { return nil }
-            let exp = (d["expires"] as? NSNumber)?.doubleValue ?? -1
-            if exp > 0 && exp < now { return nil }
-            let domain = ((d["domain"] as? String) ?? "muse.ai")
+            guard let name = d["name"] as? String, !name.isEmpty else { return nil }
+            let value = (d["value"] as? String) ?? String(describing: d["value"] ?? "")
+            let expNum = (d["expires"] as? NSNumber) ?? (d["expirationDate"] as? NSNumber)
+            let exp = expNum?.doubleValue ?? -1
+            if skipExpired && exp > 0 && exp < now { return nil }
+            let rawDomain = ((d["domain"] as? String) ?? fallback)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            let domain = rawDomain.isEmpty ? "muse.ai" : rawDomain
+            let sameSiteRaw = (d["sameSite"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedSS: String?
+            switch sameSiteRaw?.lowercased() {
+            case "lax": normalizedSS = "Lax"
+            case "strict": normalizedSS = "Strict"
+            case "none", "no_restriction": normalizedSS = "None"
+            case "": normalizedSS = nil
+            default: normalizedSS = sameSiteRaw
+            }
             return IsolatedCookie(
                 name: name, value: value, domain: domain,
                 path: (d["path"] as? String) ?? "/",
                 expires: exp,
                 secure: (d["secure"] as? Bool) ?? false,
                 httpOnly: (d["httpOnly"] as? Bool) ?? false,
-                sameSite: d["sameSite"] as? String
+                sameSite: normalizedSS
             )
         }
+    }
+
+    static func load(path: String) -> [IsolatedCookie] {
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+        return parseJSON(raw) ?? []
+    }
+
+    func makeHTTPCookie() -> HTTPCookie? {
+        let isHost = name.hasPrefix("__Host-")
+        let isSecurePrefix = name.hasPrefix("__Secure-")
+        let targetDomain = isHost
+            ? domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            : domain
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .name: name,
+            .value: value,
+            .domain: targetDomain,
+            .path: isHost ? "/" : (path.isEmpty ? "/" : path),
+            .secure: (isHost || isSecurePrefix) ? true : secure
+        ]
+        if httpOnly {
+            props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+        }
+        if expires > 0 {
+            props[.expires] = Date(timeIntervalSince1970: expires)
+        }
+        if let ss = sameSite?.lowercased() {
+            if ss == "lax" {
+                props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
+            } else if ss == "strict" {
+                props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
+            }
+        }
+        return HTTPCookie(properties: props)
+    }
+
+    init(name: String, value: String, domain: String, path: String,
+         expires: Double, secure: Bool, httpOnly: Bool, sameSite: String?) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.expires = expires
+        self.secure = secure
+        self.httpOnly = httpOnly
+        self.sameSite = sameSite
+    }
+
+    init(httpCookie c: HTTPCookie) {
+        self.name = c.name
+        self.value = c.value
+        self.domain = c.domain
+        self.path = c.path
+        self.expires = c.expiresDate?.timeIntervalSince1970 ?? -1
+        self.secure = c.isSecure
+        self.httpOnly = c.isHTTPOnly
+        self.sameSite = c.sameSitePolicy?.rawValue
     }
 
     var asDict: [String: Any] {
@@ -214,6 +339,19 @@ struct IsolatedCookie {
         let now = Date().timeIntervalSince1970
         return load(path: path)
             .filter { deviceCredentialNames.contains($0.name) && $0.expires > now }
+            .min { $0.expires < $1.expires }
+            .map { (Date(timeIntervalSince1970: $0.expires), $0.name) }
+    }
+
+    // Google / 通用邮箱登录态核心凭证
+    static let googleCredentialNames: Set<String> = [
+        "__Secure-1PSID", "__Secure-3PSID", "SID", "SAPISID", "__Secure-1PAPISID", "OSID", "__Secure-OSID", "LSID"
+    ]
+
+    static func googleLoginExpiry(path: String) -> (date: Date, name: String)? {
+        let now = Date().timeIntervalSince1970
+        return load(path: path)
+            .filter { googleCredentialNames.contains($0.name) && $0.expires > now }
             .min { $0.expires < $1.expires }
             .map { (Date(timeIntervalSince1970: $0.expires), $0.name) }
     }
@@ -815,6 +953,9 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         self.currentURL = initialURL?.absoluteString ?? ""
         let wv = DownloadableWKWebView(frame: .zero, configuration: configuration)
         wv.downloadManager = ownerSession.downloadManager
+        if let ua = ownerSession.webView.customUserAgent, !ua.isEmpty {
+            wv.customUserAgent = ua
+        }
         self.webView = wv
         super.init()
 
@@ -957,6 +1098,18 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         return ownerSession?.openPopup(configuration: configuration, initialURL: navigationAction.request.url)
     }
 
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        BrowserSession.presentOpenPanel(
+            for: webView,
+            parameters: parameters,
+            accountLabel: accountLabel,
+            completionHandler: completionHandler
+        )
+    }
+
     func webViewDidClose(_ webView: WKWebView) {
         BrowserSession.log("\(accountLabel): popup window.close()")
         window?.close()
@@ -1093,9 +1246,13 @@ private struct PopupContentView: View {
 
 // MARK: - 单账号隔离会话：按账号 UUID 持久化 WKWebsiteDataStore + 自动落盘
 final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+    static let safariDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
+
     let email: String
     let cookiePath: String?
     let isBlank: Bool
+    let site: String
+    let defaultURL: String
     private let dataStore: WKWebsiteDataStore
     private let storeID: UUID
     private var loginCheckWork: DispatchWorkItem?
@@ -1111,6 +1268,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     var onLoginChecked: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
     var onStatus: ((String) -> Void)?
+    var onGoogleUsageExtracted: (([String: Any]) -> Void)?
 
     lazy var downloadManager = WebDownloadManager(ownerSession: self)
 
@@ -1124,19 +1282,24 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             forMainFrameOnly: false
         ))
         cfg.userContentController.add(WeakScriptMessageHandler(downloadManager), name: WebDownloadManager.handlerName)
-        let saved = try? String(contentsOfFile: AppPaths.webDataDir(email)
-            .appendingPathComponent("localStorage.json").path, encoding: .utf8)
-        if let raw = saved, !raw.isEmpty,
-           let escaped = raw.replacingOccurrences(of: "\\", with: "\\\\")
-               .replacingOccurrences(of: "'", with: "\\'")
-               .replacingOccurrences(of: "\n", with: "\\n").data(using: .utf8),
-           let script = String(data: escaped, encoding: .utf8) {
-            let restore = WKUserScript(
-                source: "try{if(location.hostname.indexOf('muse.ai')>=0){var d=JSON.parse('\(script)');Object.keys(d).forEach(function(k){localStorage.setItem(k,d[k]);});}}catch(e){}",
-                injectionTime: .atDocumentStart, forMainFrameOnly: true)
-            cfg.userContentController.addUserScript(restore)
+        if site == "muse" {
+            let saved = try? String(contentsOfFile: AppPaths.webDataDir(email)
+                .appendingPathComponent("localStorage.json").path, encoding: .utf8)
+            if let raw = saved, !raw.isEmpty,
+               let escaped = raw.replacingOccurrences(of: "\\", with: "\\\\")
+                   .replacingOccurrences(of: "'", with: "\\'")
+                   .replacingOccurrences(of: "\n", with: "\\n").data(using: .utf8),
+               let script = String(data: escaped, encoding: .utf8) {
+                let restore = WKUserScript(
+                    source: "try{if(location.hostname.indexOf('muse.ai')>=0){var d=JSON.parse('\(script)');Object.keys(d).forEach(function(k){localStorage.setItem(k,d[k]);});}}catch(e){}",
+                    injectionTime: .atDocumentStart, forMainFrameOnly: true)
+                cfg.userContentController.addUserScript(restore)
+            }
         }
         let wv = DownloadableWKWebView(frame: .zero, configuration: cfg)
+        if site != "muse" {
+            wv.customUserAgent = Self.safariDesktopUA
+        }
         wv.downloadManager = downloadManager
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -1169,55 +1332,91 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         ))
     }
 
-    init(email: String, cookiePath: String? = nil, isBlank: Bool = false) {
+    init(email: String, cookiePath: String? = nil, isBlank: Bool = false,
+         site: String = "muse", defaultURL: String? = nil) {
         self.email = email
         self.cookiePath = cookiePath
         self.isBlank = isBlank
+        self.site = isBlank ? "blank" : site
+        if let u = defaultURL, !u.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.defaultURL = u.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            switch self.site {
+            case "google": self.defaultURL = "https://gemini.google.com/app"
+            case "gemini": self.defaultURL = "https://gemini.google.com/app"
+            case "antigravity": self.defaultURL = "https://antigravity.google.com/"
+            case "mail", "generic", "blank": self.defaultURL = ""
+            default: self.defaultURL = "https://muse.ai/"
+            }
+        }
         self.storeID = isBlank ? UUID() : Self.identifier(for: email)
         self.dataStore = WKWebsiteDataStore(forIdentifier: self.storeID)
         super.init()
     }
 
     func inject(_ cookies: [IsolatedCookie], completion: @escaping () -> Void) {
+        injectCookies(cookies) { _, _ in completion() }
+    }
+
+    func injectCookies(_ cookies: [IsolatedCookie], completion: @escaping (_ ok: Int, _ failed: Int) -> Void) {
         let store = dataStore.httpCookieStore
         let group = DispatchGroup()
+        var okCount = 0
+        var failCount = 0
         for c in cookies {
-            let domain = c.name.hasPrefix("__Host-")
-                ? c.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                : c.domain
-            var props: [HTTPCookiePropertyKey: Any] = [
-                .name: c.name,
-                .value: c.value,
-                .domain: domain,
-                .path: c.name.hasPrefix("__Host-") ? "/" : c.path,
-                .secure: c.name.hasPrefix("__Host-") ? true : c.secure
-            ]
-            if c.httpOnly {
-                props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
-            }
-            if c.expires > 0 {
-                props[.expires] = Date(timeIntervalSince1970: c.expires)
-            }
-            if let ss = c.sameSite?.lowercased() {
-                if ss == "lax" {
-                    props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteLax
-                } else if ss == "strict" {
-                    props[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict
-                }
-            }
-            guard let cookie = HTTPCookie(properties: props) else {
-                Self.log("\(self.email): cookie 构造失败 \(c.name) domain=\(domain)")
+            guard let cookie = c.makeHTTPCookie() else {
+                failCount += 1
+                Self.log("\(self.email): cookie 构造失败 \(c.name) domain=\(c.domain)")
                 continue
             }
+            okCount += 1
             group.enter()
             store.setCookie(cookie) {
-                Self.log("\(self.email): setCookie \(c.name) domain=\(domain)")
                 group.leave()
             }
         }
-        group.notify(queue: .main) {
-            Self.log("\(self.email): injected \(cookies.count) cookies")
-            completion()
+        group.notify(queue: .main) { [weak self] in
+            guard let self = self else {
+                completion(okCount, failCount)
+                return
+            }
+            Self.log("\(self.email): injected \(okCount) cookies (failed=\(failCount))")
+            if !self.isBlank && okCount > 0 {
+                self.autoPersistCookiesOnly()
+            }
+            completion(okCount, failCount)
+        }
+    }
+
+    func deleteCookie(_ target: IsolatedCookie, completion: @escaping () -> Void) {
+        deleteCookies(matching: {
+            $0.name == target.name && $0.domain == target.domain && $0.path == target.path
+        }) { _ in completion() }
+    }
+
+    func deleteCookies(matching predicate: @escaping (IsolatedCookie) -> Bool,
+                       completion: @escaping (Int) -> Void) {
+        let store = dataStore.httpCookieStore
+        store.getAllCookies { [weak self] all in
+            let targets = all.filter { predicate(IsolatedCookie(httpCookie: $0)) }
+            guard !targets.isEmpty else {
+                DispatchQueue.main.async { completion(0) }
+                return
+            }
+            let group = DispatchGroup()
+            for hc in targets {
+                group.enter()
+                store.delete(hc) { group.leave() }
+            }
+            group.notify(queue: .main) {
+                if let self = self {
+                    Self.log("\(self.email): deleted \(targets.count) cookie(s)")
+                    if !self.isBlank {
+                        self.autoPersistCookiesOnly()
+                    }
+                }
+                completion(targets.count)
+            }
         }
     }
 
@@ -1226,6 +1425,17 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         currentURL = url.absoluteString
         Self.log("\(email): load \(url.absoluteString)")
         webView.load(URLRequest(url: url))
+    }
+
+    func loadDefault() {
+        let target = defaultURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            Self.log("\(email): no defaultURL for site=\(site), stay blank")
+            return
+        }
+        if !navigate(target) && site == "muse" {
+            loadMuse()
+        }
     }
 
     @discardableResult
@@ -1254,7 +1464,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         } else if !currentURL.isEmpty {
             _ = navigate(currentURL)
         } else if !isBlank {
-            loadMuse()
+            loadDefault()
         }
     }
 
@@ -1270,36 +1480,72 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     func prepare(completion: @escaping () -> Void) {
         dataStore.httpCookieStore.getAllCookies { [weak self] existing in
             guard let self = self else { return }
-            let hasLogin = existing.contains { c in
-                (c.name == "hatch_sess" || c.name == "hatch_gw" || c.name == "datr")
-                    && (c.domain.contains("muse.ai") || c.domain.contains("hatch"))
-            }
             let cookies = self.cookiePath.map { IsolatedCookie.load(path: $0) } ?? []
-            if hasLogin {
-                // 若持久化 store 已有 muse.ai 登录态，检查是否缺少 meta.com 的 fs 登录态；缺失时一并补注全部 meta.com SSO cookie（保证 datr 与 fs 成对有效）
-                let existingHasMetaSession = existing.contains { c in
-                    c.name == "fs" && c.domain.lowercased().contains("meta.com")
+            if self.site == "muse" {
+                let hasLogin = existing.contains { c in
+                    (c.name == "hatch_sess" || c.name == "hatch_gw" || c.name == "datr")
+                        && (c.domain.contains("muse.ai") || c.domain.contains("hatch"))
                 }
-                let fileMetaCookies = cookies.filter { $0.domain.lowercased().contains("meta.com") }
-                let toInject: [IsolatedCookie]
-                if !existingHasMetaSession && !fileMetaCookies.isEmpty {
-                    toInject = fileMetaCookies
-                } else {
-                    let existingTrimmed = Set(existing.map { "\($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\($0.name)" })
-                    toInject = fileMetaCookies.filter { c in
-                        let k = "\(c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\(c.name)"
-                        return !existingTrimmed.contains(k)
+                if hasLogin {
+                    // 若持久化 store 已有 muse.ai 登录态，检查是否缺少 meta.com 的 fs 登录态；缺失时一并补注全部 meta.com SSO cookie（保证 datr 与 fs 成对有效）
+                    let existingHasMetaSession = existing.contains { c in
+                        c.name == "fs" && c.domain.lowercased().contains("meta.com")
                     }
+                    let fileMetaCookies = cookies.filter { $0.domain.lowercased().contains("meta.com") }
+                    let toInject: [IsolatedCookie]
+                    if !existingHasMetaSession && !fileMetaCookies.isEmpty {
+                        toInject = fileMetaCookies
+                    } else {
+                        let existingTrimmed = Set(existing.map { "\($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\($0.name)" })
+                        toInject = fileMetaCookies.filter { c in
+                            let k = "\(c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\(c.name)"
+                            return !existingTrimmed.contains(k)
+                        }
+                    }
+                    if toInject.isEmpty {
+                        Self.log("\(self.email): reuse persisted store \(self.storeID) (\(existing.count) cookies)")
+                        DispatchQueue.main.async { completion() }
+                    } else {
+                        Self.log("\(self.email): supplement \(toInject.count) meta.com cookies into store \(self.storeID)")
+                        self.inject(toInject) { completion() }
+                    }
+                    return
                 }
-                if toInject.isEmpty {
-                    Self.log("\(self.email): reuse persisted store \(self.storeID) (\(existing.count) cookies)")
+            } else if self.site == "google" || self.site == "gemini" || self.site == "antigravity" {
+                let hasGoogleLogin = existing.contains { c in
+                    IsolatedCookie.googleCredentialNames.contains(c.name)
+                        && (c.domain.lowercased().contains("google.com") || c.domain.lowercased().contains("antigravity.google"))
+                }
+                if hasGoogleLogin {
+                    let existingTrimmed = Set(existing.map { "\($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\($0.name)" })
+                    let toInject = cookies.filter { c in
+                        let d = c.domain.lowercased()
+                        let isAppCookie = d.contains("gemini.google.com") || d.contains("antigravity.google")
+                        let k = "\(d.trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\(c.name)"
+                        return isAppCookie && !existingTrimmed.contains(k)
+                    }
+                    if toInject.isEmpty {
+                        Self.log("\(self.email): reuse persisted Google store \(self.storeID) (\(existing.count) cookies)")
+                        DispatchQueue.main.async { completion() }
+                    } else {
+                        Self.log("\(self.email): supplement \(toInject.count) Google app cookies into store \(self.storeID)")
+                        self.inject(toInject) { completion() }
+                    }
+                    return
+                }
+            } else {
+                let now = Date().timeIntervalSince1970
+                let hasPersisted = existing.contains { c in
+                    let exp = c.expiresDate?.timeIntervalSince1970 ?? -1
+                    return exp <= 0 || exp > now
+                }
+                if hasPersisted {
+                    Self.log("\(self.email): reuse persisted generic store \(self.storeID) (\(existing.count) cookies)")
                     DispatchQueue.main.async { completion() }
-                } else {
-                    Self.log("\(self.email): supplement \(toInject.count) meta.com cookies into store \(self.storeID)")
-                    self.inject(toInject) { completion() }
+                    return
                 }
-                return
             }
+
             if cookies.isEmpty {
                 Self.log("\(self.email): no initial cookies, store \(self.storeID)")
                 DispatchQueue.main.async { completion() }
@@ -1356,13 +1602,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             let list: [IsolatedCookie] = all.compactMap { c in
                 let exp = c.expiresDate?.timeIntervalSince1970 ?? -1
                 if exp > 0 && exp < now { return nil }
-                return IsolatedCookie(
-                    name: c.name, value: c.value,
-                    domain: c.domain,
-                    path: c.path,
-                    expires: exp, secure: c.isSecure, httpOnly: c.isHTTPOnly,
-                    sameSite: c.sameSitePolicy?.rawValue
-                )
+                return IsolatedCookie(httpCookie: c)
             }
             Self.log("\(self.email): exportCookies \(list.count)")
             DispatchQueue.main.async { completion(list) }
@@ -1438,15 +1678,86 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         return openPopup(configuration: configuration, initialURL: navigationAction.request.url)
     }
 
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        Self.presentOpenPanel(
+            for: webView,
+            parameters: parameters,
+            accountLabel: isBlank ? "空白页" : email,
+            completionHandler: completionHandler
+        )
+    }
+
+    static func presentOpenPanel(for webView: WKWebView,
+                                 parameters: WKOpenPanelParameters,
+                                 accountLabel: String,
+                                 completionHandler: @escaping ([URL]?) -> Void) {
+        DispatchQueue.main.async {
+            let panel = NSOpenPanel()
+            panel.title = "选择文件"
+            panel.prompt = "选择"
+            panel.canChooseFiles = !parameters.allowsDirectories
+            panel.canChooseDirectories = parameters.allowsDirectories
+            panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+            panel.canCreateDirectories = false
+            panel.resolvesAliases = true
+
+            var didComplete = false
+            let finish: ([URL]?) -> Void = { urls in
+                guard !didComplete else { return }
+                didComplete = true
+                if let urls = urls, !urls.isEmpty {
+                    Self.log("\(accountLabel): openPanel selected \(urls.count) file(s)")
+                    completionHandler(urls)
+                } else {
+                    Self.log("\(accountLabel): openPanel cancelled")
+                    completionHandler(nil)
+                }
+            }
+
+            Self.log("\(accountLabel): openPanel requested (multi=\(parameters.allowsMultipleSelection), dir=\(parameters.allowsDirectories))")
+            let handler: (NSApplication.ModalResponse) -> Void = { resp in
+                finish(resp == .OK ? panel.urls : nil)
+            }
+            if let win = webView.window ?? NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible }) {
+                panel.beginSheetModal(for: win, completionHandler: handler)
+            } else {
+                panel.begin(completionHandler: handler)
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if let u = webView.url?.absoluteString, !u.isEmpty {
             DispatchQueue.main.async { self.currentURL = u }
+            if !isBlank && site == "google" && u.lowercased().contains("gemini.google.com/usage") {
+                scheduleUsageCapture(attempt: 1)
+            }
         }
         loginCheckWork?.cancel()
         autoPersist()
         let work = DispatchWorkItem { [weak self] in self?.checkLogin(attempt: 1) }
         loginCheckWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    private func scheduleUsageCapture(attempt: Int) {
+        guard attempt <= 8 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 1 ? 1.8 : 1.0)) { [weak self] in
+            guard let self = self else { return }
+            let cur = self.webView.url?.absoluteString.lowercased() ?? ""
+            guard cur.contains("gemini.google.com/usage") else { return }
+            GeminiUsageProbe.extractFromWebView(self.webView) { [weak self] parsed in
+                guard let self = self else { return }
+                if let parsed = parsed {
+                    self.onGoogleUsageExtracted?(parsed)
+                } else {
+                    self.scheduleUsageCapture(attempt: attempt + 1)
+                }
+            }
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1460,12 +1771,25 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     }
 
     private func checkLogin(attempt: Int) {
-        webView.evaluateJavaScript("!!document.querySelector('textarea')") { [weak self] res, err in
+        let js: String
+        switch site {
+        case "muse":
+            js = "!!document.querySelector('textarea')"
+        case "google":
+            js = "(function(){var h=(location.hostname||'').toLowerCase();var u=(location.href||'').toLowerCase();if(h.indexOf('accounts.google.com')>=0&&(u.indexOf('/signin')>=0||u.indexOf('/v3/signin')>=0))return false;if(h.indexOf('gemini.google.com')>=0)return !!document.querySelector('rich-textarea,[contenteditable=\"true\"],textarea');if(h.indexOf('antigravity.google')>=0)return true;return h.indexOf('google.com')>=0;})()"
+        case "gemini":
+            js = "(function(){var h=(location.hostname||'').toLowerCase();if(h.indexOf('accounts.google.com')>=0)return false;if(h.indexOf('gemini.google.com')<0)return false;return !!document.querySelector('rich-textarea,[contenteditable=\"true\"],textarea');})()"
+        case "antigravity":
+            js = "(function(){var h=(location.hostname||'').toLowerCase();if(h.indexOf('accounts.google.com')>=0)return false;return h.indexOf('antigravity.google')>=0;})()"
+        default:
+            js = "(function(){var u=(location.href||'').toLowerCase();if(u.indexOf('accounts.google.com/signin')>=0||u.indexOf('accounts.google.com/v3/signin')>=0)return false;return true;})()"
+        }
+        webView.evaluateJavaScript(js) { [weak self] res, err in
             guard let self = self else { return }
             let ok = (res as? Bool) ?? false
             let url = self.webView.url?.absoluteString ?? ""
             if ok || attempt >= 3 {
-                Self.log("\(self.email): loginOk=\(ok) attempt=\(attempt) url=\(url) err=\(err?.localizedDescription ?? "")")
+                Self.log("\(self.email): loginOk=\(ok) site=\(self.site) attempt=\(attempt) url=\(url) err=\(err?.localizedDescription ?? "")")
                 if ok { self.autoPersist() }
                 self.onLoginChecked?(ok)
             } else {
@@ -1529,41 +1853,46 @@ final class BrowserPool: ObservableObject {
         }
     }
 
-    func resetStore(for email: String, sourceCookiePath: String?, completion: @escaping () -> Void) {
-        // 先保留当前设备唯一标识 cookie（如 datr / hatch_native_auth_device / __Host-hatch_one_tap / ig_did）
+    func resetStore(for email: String, sourceCookiePath: String?, site: String = "muse",
+                    completion: @escaping () -> Void) {
+        let isMuse = (site == "muse")
+        // Muse 保留当前设备唯一标识 cookie（如 datr / hatch_native_auth_device / __Host-hatch_one_tap / ig_did）
         let deviceCookieNames: Set<String> = [
             "datr", "hatch_native_auth_device", "__Host-hatch_one_tap", "ig_did"
         ]
         let rtPath = AppPaths.runtimeCookiePath(email)
-        let savedRuntime = IsolatedCookie.load(path: rtPath.path)
-        let savedDeviceCookies = savedRuntime.filter { deviceCookieNames.contains($0.name) }
+        let savedDeviceCookies = isMuse
+            ? IsolatedCookie.load(path: rtPath.path).filter { deviceCookieNames.contains($0.name) }
+            : []
 
         // 关闭现有实例且不回写旧运行态，避免异步落盘覆盖刚清理的文件
         release(email, persist: false)
-        // 删除 runtime_cookies；保留 data/webdata/<email>/localStorage.json（内含 hatch:debug:device-id）
+        // 删除 runtime_cookies；Muse 保留 data/webdata/<email>/localStorage.json（内含 hatch:debug:device-id）
         try? FileManager.default.removeItem(at: rtPath)
 
-        // 生成新的 runtime_cookies：以源文件为准，若源文件缺失某些设备 ID cookie 则回填保留
+        // 生成新的 runtime_cookies：以源文件为准，若 Muse 源文件缺失某些设备 ID cookie 则回填保留
         if let src = sourceCookiePath, !src.isEmpty, FileManager.default.fileExists(atPath: src) {
             var merged = IsolatedCookie.load(path: src)
-            let srcKeys = Set(merged.map { "\($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\($0.name)" })
-            for dc in savedDeviceCookies {
-                let k = "\(dc.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\(dc.name)"
-                if !srcKeys.contains(k) {
-                    merged.append(dc)
+            if isMuse && !savedDeviceCookies.isEmpty {
+                let srcKeys = Set(merged.map { "\($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\($0.name)" })
+                for dc in savedDeviceCookies {
+                    let k = "\(dc.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))|\(dc.name)"
+                    if !srcKeys.contains(k) {
+                        merged.append(dc)
+                    }
                 }
             }
             if !merged.isEmpty {
                 try? FileManager.default.createDirectory(at: AppPaths.runtimeCookieDir, withIntermediateDirectories: true)
                 try? IsolatedCookie.serialize(merged).write(to: rtPath, atomically: true, encoding: .utf8)
-                BrowserSession.log("\(email): reset runtime cookie (preserved device IDs, total=\(merged.count))")
+                BrowserSession.log("\(email): reset runtime cookie (site=\(site), total=\(merged.count))")
             }
         }
 
         let id = BrowserSession.identifier(for: email)
         let store = WKWebsiteDataStore(forIdentifier: id)
-        // 仅清理 Cookie 和缓存，保留 localStorage 中的设备标识
-        let clearTypes: Set<String> = [
+        // 清理 Cookie 和缓存；Muse 保留 localStorage 中的设备标识
+        var clearTypes: Set<String> = [
             WKWebsiteDataTypeCookies,
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
@@ -1572,8 +1901,12 @@ final class BrowserPool: ObservableObject {
             WKWebsiteDataTypeServiceWorkerRegistrations,
             WKWebsiteDataTypeSessionStorage
         ]
+        if !isMuse {
+            clearTypes.insert(WKWebsiteDataTypeLocalStorage)
+            clearTypes.insert(WKWebsiteDataTypeIndexedDBDatabases)
+        }
         store.removeData(ofTypes: clearTypes, modifiedSince: .distantPast) {
-            BrowserSession.log("\(email): store \(id) cookies/cache cleared (localStorage & device-id preserved)")
+            BrowserSession.log("\(email): store \(id) cleared (site=\(site))")
             DispatchQueue.main.async { completion() }
         }
     }
@@ -1594,26 +1927,277 @@ final class BrowserPool: ObservableObject {
     }
 
     func open(email: String, cookiePath: String,
+              site: String = "muse",
+              defaultURL: String? = nil,
               initialURL: String? = nil,
               onDone: @escaping (Bool) -> Void,
               onError: @escaping (String) -> Void,
-              onStatus: ((String) -> Void)? = nil) {
-        let s = BrowserSession(email: email, cookiePath: cookiePath)
+              onStatus: ((String) -> Void)? = nil,
+              onGoogleUsageExtracted: (([String: Any]) -> Void)? = nil) {
+        let s = BrowserSession(email: email, cookiePath: cookiePath, site: site, defaultURL: defaultURL)
         sessions[email]?.stop()
         s.onLoginChecked = onDone
         s.onError = onError
         s.onStatus = onStatus
+        s.onGoogleUsageExtracted = onGoogleUsageExtracted
         _ = s.webView
         sessions[email] = s
         s.prepare {
             if s.webView.url == nil {
                 if let u = initialURL, u.hasPrefix("http://") || u.hasPrefix("https://") {
-                    if !s.navigate(u) { s.loadMuse() }
+                    if !s.navigate(u) { s.loadDefault() }
                 } else {
-                    s.loadMuse()
+                    s.loadDefault()
                 }
             }
         }
+    }
+}
+
+// MARK: - Gemini 实时用量读取器（从渲染后的 gemini.google.com/usage 可见文本精准提取「当前用量 / 每周限额」）
+final class GeminiUsageProbe: NSObject, WKNavigationDelegate {
+    static let extractJS = #"""
+    (function(){
+      var host = (location.hostname || '').toLowerCase();
+      var href = (location.href || '').toLowerCase();
+      if (host.indexOf('accounts.google.com') >= 0 && (href.indexOf('signin') >= 0 || href.indexOf('servicelogin') >= 0)) {
+        return JSON.stringify({ loginExpired: true, host: host });
+      }
+      var txt = (document.body && document.body.innerText) ? document.body.innerText : '';
+      if (!txt || txt.length < 10) return JSON.stringify({ ready: false, host: host });
+
+      var curUsed = null, curReset = '', weekUsed = null, weekReset = '';
+      var mCurZh = txt.match(/当前用量[\s\S]{0,80}?已使用\s*(\d{1,3})\s*%/);
+      if (mCurZh) curUsed = parseInt(mCurZh[1], 10);
+      else {
+        var mCurEn = txt.match(/Current\s+usage[\s\S]{0,80}?(\d{1,3})\s*%\s*used/i);
+        if (mCurEn) curUsed = parseInt(mCurEn[1], 10);
+      }
+      var mCurR = txt.match(/当前用量[\s\S]{0,140}?重置时间[：:]\s*([^\n]+)/);
+      if (!mCurR) mCurR = txt.match(/Current\s+usage[\s\S]{0,140}?Resets?(?:\s+at)?[：:\s]+([^\n]+)/i);
+      if (mCurR) curReset = mCurR[1].trim().slice(0, 40);
+
+      var mWkZh = txt.match(/每周限额[\s\S]{0,80}?已使用\s*(\d{1,3})\s*%/);
+      if (mWkZh) weekUsed = parseInt(mWkZh[1], 10);
+      else {
+        var mWkEn = txt.match(/Weekly\s+limit[\s\S]{0,80}?(\d{1,3})\s*%\s*used/i);
+        if (mWkEn) weekUsed = parseInt(mWkEn[1], 10);
+      }
+      var mWkR = txt.match(/每周限额[\s\S]{0,140}?重置时间[：:]\s*([^\n]+)/);
+      if (!mWkR) mWkR = txt.match(/Weekly\s+limit[\s\S]{0,140}?Resets?(?:\s+at)?[：:\s]+([^\n]+)/i);
+      if (mWkR) weekReset = mWkR[1].trim().slice(0, 40);
+
+      var tierM = txt.match(/Google AI Ultra|Google AI Pro|Google AI Plus|Gemini Advanced|Team Premium|Team Standard|Workspace AI Credits/i);
+      var credM = txt.match(/([\d,]+)\s*(?:AI\s*)?(?:credits|积分)/i);
+
+      if (curUsed === null && weekUsed === null && !credM) {
+        return JSON.stringify({ ready: false, host: host, plan: tierM ? tierM[0] : '' });
+      }
+      return JSON.stringify({
+        ready: true,
+        host: host,
+        plan: tierM ? tierM[0] : '',
+        curUsed: curUsed,
+        curReset: curReset,
+        weekUsed: weekUsed,
+        weekReset: weekReset,
+        credits: credM ? (credM[1] + ' AI 积分') : ''
+      });
+    })()
+    """#
+
+    private static var activeProbes: [UUID: GeminiUsageProbe] = [:]
+
+    static func buildQuotaDict(from obj: [String: Any], defaultPlan: String) -> [String: Any]? {
+        if obj["ready"] as? Bool != true { return nil }
+        let plan = (obj["plan"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let curUsed = obj["curUsed"] as? Int
+        let weekUsed = obj["weekUsed"] as? Int
+        let curReset = (obj["curReset"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let weekReset = (obj["weekReset"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let credits = (obj["credits"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let cur = curUsed {
+            let clampedCur = max(0, min(100, cur))
+            let rem = max(0, 100 - clampedCur)
+            var lines: [String] = []
+            lines.append(curReset.isEmpty ? "当前已用 \(clampedCur)%" : "当前已用 \(clampedCur)%（重置 \(curReset)）")
+            var extra = ""
+            if let wk = weekUsed {
+                let clampedWk = max(0, min(100, wk))
+                lines.append(weekReset.isEmpty ? "每周已用 \(clampedWk)%" : "每周已用 \(clampedWk)%（重置 \(weekReset)）")
+                extra = "周剩 \(max(0, 100 - clampedWk))%"
+            } else if !credits.isEmpty {
+                extra = credits
+            }
+            return [
+                "source": "google_dom",
+                "plan": plan.isEmpty ? defaultPlan : plan,
+                "text": "剩 \(rem)%",
+                "percent": rem,
+                "detail": lines.joined(separator: "\n"),
+                "extra": extra
+            ]
+        } else if let wk = weekUsed {
+            let clampedWk = max(0, min(100, wk))
+            let rem = max(0, 100 - clampedWk)
+            let line = weekReset.isEmpty ? "每周已用 \(clampedWk)%" : "每周已用 \(clampedWk)%（重置 \(weekReset)）"
+            return [
+                "source": "google_dom",
+                "plan": plan.isEmpty ? defaultPlan : plan,
+                "text": "周剩 \(rem)%",
+                "percent": rem,
+                "detail": line,
+                "extra": credits
+            ]
+        } else if !credits.isEmpty {
+            return [
+                "source": "google_dom",
+                "plan": plan.isEmpty ? defaultPlan : plan,
+                "text": credits,
+                "detail": "来自当前打开页面（\((obj["host"] as? String) ?? "Google")）",
+                "extra": ""
+            ]
+        }
+        return nil
+    }
+
+    static func extractFromWebView(_ webView: WKWebView, completion: @escaping ([String: Any]?) -> Void) {
+        webView.evaluateJavaScript(extractJS) { val, _ in
+            guard let raw = val as? String,
+                  let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(nil)
+                return
+            }
+            if obj["loginExpired"] as? Bool == true {
+                completion(["loginExpired": true])
+                return
+            }
+            completion(obj["ready"] as? Bool == true ? obj : nil)
+        }
+    }
+
+    private let id = UUID()
+    private let email: String
+    private let cookiePath: String?
+    private let defaultPlan: String
+    private var webView: WKWebView?
+    private var finished = false
+    private var pollCount = 0
+    private var completion: (([String: Any]?, String?) -> Void)?
+
+    private init(email: String, cookiePath: String?, defaultPlan: String,
+                 completion: @escaping ([String: Any]?, String?) -> Void) {
+        self.email = email
+        self.cookiePath = cookiePath
+        self.defaultPlan = defaultPlan
+        self.completion = completion
+        super.init()
+    }
+
+    static func fetch(email: String, cookiePath: String?, defaultPlan: String,
+                      completion: @escaping ([String: Any]?, String?) -> Void) {
+        let probe = GeminiUsageProbe(email: email, cookiePath: cookiePath,
+                                     defaultPlan: defaultPlan, completion: completion)
+        activeProbes[probe.id] = probe
+        probe.start()
+    }
+
+    private func start() {
+        let storeID = BrowserSession.identifier(for: email)
+        let dataStore = WKWebsiteDataStore(forIdentifier: storeID)
+        let runLoad = { [weak self] in
+            guard let self = self, !self.finished else { return }
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = dataStore
+            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768), configuration: cfg)
+            wv.customUserAgent = BrowserSession.safariDesktopUA
+            wv.navigationDelegate = self
+            self.webView = wv
+            if let url = URL(string: "https://gemini.google.com/usage") {
+                wv.load(URLRequest(url: url))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 18.0) { [weak self] in
+                self?.finish(nil, error: "读取超时，请打开「Gemini用量」页后再点「刷额度」")
+            }
+        }
+
+        dataStore.httpCookieStore.getAllCookies { [weak self] existing in
+            guard let self = self, !self.finished else { return }
+            let hasGoogle = existing.contains { c in
+                IsolatedCookie.googleCredentialNames.contains(c.name)
+                    && c.domain.lowercased().contains("google.com")
+            }
+            if hasGoogle {
+                DispatchQueue.main.async { runLoad() }
+                return
+            }
+            let cookies = self.cookiePath.map { IsolatedCookie.load(path: $0) } ?? []
+            guard !cookies.isEmpty else {
+                DispatchQueue.main.async { self.finish(nil, error: "无有效 Google Cookie") }
+                return
+            }
+            let group = DispatchGroup()
+            for c in cookies {
+                if let hc = c.makeHTTPCookie() {
+                    group.enter()
+                    dataStore.httpCookieStore.setCookie(hc) { group.leave() }
+                }
+            }
+            group.notify(queue: .main) { runLoad() }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        poll()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finish(nil, error: error.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finish(nil, error: error.localizedDescription)
+    }
+
+    private func poll() {
+        guard !finished, let wv = webView else { return }
+        pollCount += 1
+        let delay: TimeInterval = (pollCount == 1) ? 1.5 : 0.9
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, !self.finished, let wv = self.webView else { return }
+            Self.extractFromWebView(wv) { [weak self] parsed in
+                guard let self = self, !self.finished else { return }
+                if let parsed = parsed {
+                    if parsed["loginExpired"] as? Bool == true {
+                        self.finish(nil, error: "Google 登录态已失效")
+                        return
+                    }
+                    if let qDict = Self.buildQuotaDict(from: parsed, defaultPlan: self.defaultPlan) {
+                        self.finish(qDict, error: nil)
+                        return
+                    }
+                }
+                if self.pollCount >= 12 {
+                    self.finish(nil, error: "未识别到用量百分比，请打开「Gemini用量」页查看")
+                } else {
+                    self.poll()
+                }
+            }
+        }
+    }
+
+    private func finish(_ data: [String: Any]?, error: String?) {
+        guard !finished else { return }
+        finished = true
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView = nil
+        let cb = completion
+        completion = nil
+        Self.activeProbes.removeValue(forKey: id)
+        DispatchQueue.main.async { cb?(data, error) }
     }
 }
 

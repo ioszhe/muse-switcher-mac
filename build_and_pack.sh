@@ -21,6 +21,8 @@ echo "[2/4] 编译 SwiftUI 前端 ($ARCH)..."
 swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" \
   "$SRC_DIR/main.swift" \
   "$SRC_DIR/IsolatedWebView.swift" \
+  "$SRC_DIR/WebDavSync.swift" \
+  -lz \
   -o "$APP_PATH/Contents/MacOS/launcher"
 
 echo "[3/4] 打包 $OUT_ZIP ..."

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""从 ego lite 磁盘 cookie 库导出 profile 的 muse.ai 登录 cookie。
+"""从 ego lite 磁盘 cookie 库导出 profile 的指定域名 cookie（默认 muse.ai、meta.com，支持 '*' 导出全部）。
 
 ego(Chromium) 在 macOS 上把 cookie 加密存进 SQLite：
   encrypted_value = b"v10" + AES-128-CBC(key=PBKDF2-HMAC-SHA1(SafeStorage, "saltysalt", 1003, 16), IV=b" "*16)
@@ -45,14 +45,38 @@ def decrypt_value(ev, host_key, ak):
     return p.decode("utf-8", "replace")
 
 
-def export_cookies(profile_id, ak=None):
-    """返回该 profile 的 muse.ai cookie 列表（明文，CDP setCookies 格式）。"""
+def _build_domain_where(domains):
+    try:
+        import store
+        norm = store.normalize_cookie_domains(domains, fallback_default=True)
+    except Exception:
+        raw = domains if isinstance(domains, (list, tuple)) else [str(domains or "")]
+        norm = [str(x).strip().lower().lstrip(".") for x in raw if str(x).strip()] or ["muse.ai", "meta.com"]
+    if "*" in norm:
+        return "", ()
+    clauses = []
+    params = []
+    for d in norm:
+        if "." in d:
+            clauses.append("(LOWER(host_key) = ? OR LOWER(host_key) LIKE ?)")
+            params.extend([d, "%." + d])
+        else:
+            clauses.append("LOWER(host_key) LIKE ?")
+            params.append("%" + d + "%")
+    if not clauses:
+        return "", ()
+    return " where " + " or ".join(clauses), tuple(params)
+
+
+def export_cookies(profile_id, ak=None, domains=None):
+    """返回该 profile 匹配指定域名的 cookie 列表（明文，CDP setCookies 格式）。"""
     if AES is None:
         return []
     ak = ak or aes_key()
     db = os.path.join(EGO_ROOT, profile_id, "Cookies")
     if not os.path.exists(db):
         return []
+    where_sql, params = _build_domain_where(domains)
     tmp = tempfile.mktemp(suffix=".db")
     try:
         shutil.copy(db, tmp)
@@ -62,8 +86,8 @@ def export_cookies(profile_id, ak=None):
         c = sqlite3.connect(tmp)
         rows = c.execute(
             "select host_key,name,encrypted_value,value,path,expires_utc,"
-            "is_httponly,is_secure,samesite from cookies "
-            "where host_key like '%muse.ai%' or host_key like '%meta.com%'").fetchall()
+            "is_httponly,is_secure,samesite from cookies" + where_sql,
+            params).fetchall()
         c.close()
     finally:
         for f in (tmp, tmp + "-wal", tmp + "-shm"):
@@ -90,11 +114,14 @@ def export_cookies(profile_id, ak=None):
     return out
 
 
-def save_cookies(email, cookies, data_dir):
-    d = os.path.join(data_dir, "cookies")
-    os.makedirs(d, exist_ok=True)
-    safe = "".join(ch if ch.isalnum() or ch in "@._-" else "_" for ch in email)
-    path = os.path.join(d, safe + ".txt")
+def save_cookies_to_dir(name, cookies, target_dir):
+    os.makedirs(target_dir, exist_ok=True)
+    safe = "".join(ch if ch.isalnum() or ch in "@._-" else "_" for ch in name)
+    path = os.path.join(target_dir, safe + ".txt")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cookies, f, ensure_ascii=False, indent=2)
     return path
+
+
+def save_cookies(email, cookies, data_dir):
+    return save_cookies_to_dir(email, cookies, os.path.join(data_dir, "cookies"))

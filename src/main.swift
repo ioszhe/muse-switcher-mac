@@ -3,6 +3,117 @@ import Foundation
 import UniformTypeIdentifiers
 
 // MARK: - 数据模型
+enum AccountSite: String, CaseIterable, Identifiable {
+    case muse
+    case google
+    case mail
+
+    var id: String { rawValue }
+
+    static func parse(_ raw: String?) -> AccountSite {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "google", "gemini", "gemini.google.com", "antigravity", "agy", "antigravity.google", "antigravity.google.com":
+            return .google
+        case "mail", "email", "generic", "other":
+            return .mail
+        default:
+            return .muse
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .muse: return "Muse"
+        case .google: return "Google"
+        case .mail: return "Mail"
+        }
+    }
+
+    var defaultURL: String {
+        switch self {
+        case .muse: return "https://muse.ai/"
+        case .google: return "https://gemini.google.com/app"
+        case .mail: return ""
+        }
+    }
+
+    var badgeColor: Color {
+        switch self {
+        case .muse: return Color(red: 0.00, green: 0.42, blue: 0.88)
+        case .google: return Color(red: 0.43, green: 0.28, blue: 0.85)
+        case .mail: return Color(red: 0.45, green: 0.48, blue: 0.54)
+        }
+    }
+}
+
+enum AccountGroupFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case muse = "Muse"
+    case google = "Google"
+    case mail = "Mail"
+
+    var id: String { rawValue }
+
+    func matches(_ acc: Account) -> Bool {
+        switch self {
+        case .all: return true
+        case .muse: return acc.type != "blank" && acc.siteEnum == .muse
+        case .google: return acc.type != "blank" && acc.siteEnum == .google
+        case .mail: return acc.type != "blank" && acc.siteEnum == .mail
+        }
+    }
+}
+
+enum EgoSyncTarget: String, CaseIterable, Identifiable {
+    case muse
+    case gemini
+    case antigravity
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .muse: return "Muse"
+        case .gemini: return "Gemini"
+        case .antigravity: return "AGY"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .muse: return "Muse"
+        case .gemini: return "Gemini"
+        case .antigravity: return "Antigravity"
+        }
+    }
+
+    var defaultDomainsText: String {
+        switch self {
+        case .muse: return "muse.ai, meta.com"
+        case .gemini: return "google.com, gemini.google.com, googleusercontent.com, gstatic.com"
+        case .antigravity: return "google.com, antigravity.google.com, antigravity.google, googleusercontent.com, gstatic.com"
+        }
+    }
+}
+
+enum GoogleSubFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case gemini = "Gemini"
+    case antigravity = "AGY"
+    case untagged = "未细分"
+
+    var id: String { rawValue }
+
+    func matches(_ acc: Account) -> Bool {
+        switch self {
+        case .all: return true
+        case .gemini: return acc.googleApps.contains("gemini")
+        case .antigravity: return acc.googleApps.contains("antigravity")
+        case .untagged: return acc.googleApps.isEmpty
+        }
+    }
+}
+
 struct Account: Identifiable, Equatable {
     let email: String
     let type: String
@@ -10,7 +121,33 @@ struct Account: Identifiable, Equatable {
     var profileId: String
     var lastUsed: Int
     var name: String
+    var createdBy: String = ""
+    var site: String = ""
+    var effectiveSite: String = "muse"
+    var homeUrl: String = ""
+    var resolvedHomeUrl: String = ""
+    var googleApps: [String] = []
     var id: String { email }
+
+    var siteEnum: AccountSite {
+        if type == "blank" { return .mail }
+        return AccountSite.parse(effectiveSite.isEmpty ? site : effectiveSite)
+    }
+
+    var supportsQuota: Bool {
+        type == "cookie" && (siteEnum == .muse || siteEnum == .google)
+    }
+
+    var mailBadgeLabel: String {
+        let low = resolvedHomeUrl.lowercased()
+        if low.contains("163.com") { return "163" }
+        if low.contains("126.com") { return "126" }
+        if low.contains("outlook.") || low.contains("live.com") { return "Outlook" }
+        if low.contains("mail.google.com") { return "Gmail" }
+        if low.contains("qq.com") { return "QQ" }
+        if low.contains("icloud.com") { return "iCloud" }
+        return "Mail"
+    }
 }
 
 struct QuotaInfo: Codable, Equatable {
@@ -20,6 +157,7 @@ struct QuotaInfo: Codable, Equatable {
     var detail: String = ""
     var extra: String = ""
     var status: String = ""
+    var source: String = ""
     var ts: Int = 0
 
     var remainingTokensLabel: String? {
@@ -44,6 +182,10 @@ struct QuotaInfo: Codable, Equatable {
         let base = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let rem = remainingTokensLabel {
             return base.isEmpty ? rem : "\(base) · \(rem)"
+        }
+        let ext = extra.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ext.hasPrefix("周剩 ") {
+            return base.isEmpty ? ext : "\(base) · \(ext)"
         }
         return base
     }
@@ -103,6 +245,7 @@ class Backend {
 class VM: ObservableObject {
     @Published var accounts: [Account] = []
     @Published var keepAlive: Int = 1
+    @Published var cookieDomains: [String] = ["muse.ai", "meta.com"]
     @Published var quotas: [String: QuotaInfo] = [:]
     @Published var selected: String?
     @Published var activeSessionKey: String?
@@ -133,10 +276,21 @@ class VM: ObservableObject {
             guard let email = d["email"] as? String,
                   let type = d["type"] as? String,
                   let secret = d["secret"] as? String else { return nil }
+            let rawSite = d["site"] as? String ?? ""
+            let effSite = d["effectiveSite"] as? String ?? (type == "blank" ? "blank" : (rawSite.isEmpty ? "muse" : rawSite))
+            let rawHome = d["homeUrl"] as? String ?? ""
+            let resolvedHome = d["resolvedHomeUrl"] as? String ?? rawHome
+            let apps = d["googleApps"] as? [String] ?? []
             return Account(email: email, type: type, secret: secret,
                            profileId: d["profileId"] as? String ?? "",
                            lastUsed: d["lastUsed"] as? Int ?? 0,
-                           name: d["name"] as? String ?? "")
+                           name: d["name"] as? String ?? "",
+                           createdBy: d["createdBy"] as? String ?? "",
+                           site: rawSite,
+                           effectiveSite: effSite,
+                           homeUrl: rawHome,
+                           resolvedHomeUrl: resolvedHome,
+                           googleApps: apps)
         }
     }
 
@@ -151,6 +305,7 @@ class VM: ObservableObject {
                 detail: d["detail"] as? String ?? "",
                 extra: d["extra"] as? String ?? "",
                 status: d["status"] as? String ?? "",
+                source: d["source"] as? String ?? "",
                 ts: d["ts"] as? Int ?? 0)
         }
         quotas = m
@@ -166,7 +321,12 @@ class VM: ObservableObject {
                     selected = accounts.first?.email
                 }
             }
-            if let cfg = obj["config"] as? [String: Any] { keepAlive = cfg["KeepAlive"] as? Int ?? keepAlive }
+            if let cfg = obj["config"] as? [String: Any] {
+                keepAlive = cfg["KeepAlive"] as? Int ?? keepAlive
+                if let ds = cfg["CookieDomains"] as? [String], !ds.isEmpty {
+                    cookieDomains = ds
+                }
+            }
             if let q = obj["quotas"] as? [String: Any] { applyQuotas(q) }
             let ok = obj["ok"] as? Bool ?? false
             status = ok ? (okMsg?(obj) ?? "完成") : ("失败: " + (obj["error"] as? String ?? "未知错误"))
@@ -193,6 +353,9 @@ class VM: ObservableObject {
                 }
                 if let cfg = obj["config"] as? [String: Any] {
                     self.keepAlive = cfg["KeepAlive"] as? Int ?? self.keepAlive
+                    if let ds = cfg["CookieDomains"] as? [String], !ds.isEmpty {
+                        self.cookieDomains = ds
+                    }
                 }
                 self.cookieRevision += 1
                 let ok = obj["ok"] as? Bool ?? false
@@ -229,6 +392,11 @@ class VM: ObservableObject {
     }
 
     func refreshQuota(email: String) {
+        let acc = accounts.first(where: { $0.email == email })
+        if let acc = acc, !acc.supportsQuota {
+            status = "该账号分组不支持额度查询"
+            return
+        }
         busy = true
         status = "正在获取额度: \(email)..."
         let runBackend = { [weak self] in
@@ -236,9 +404,63 @@ class VM: ObservableObject {
                 guard let self = self else { return }
                 self.handle(res, okMsg: { obj in
                     let q = (obj["quota"] as? [String: Any])
-                    return q?["ok"] as? Bool == true ? "额度已刷新" : "额度获取失败: \(q?["error"] as? String ?? "未知错误")"
+                    if q?["ok"] as? Bool == true {
+                        let txt = q?["text"] as? String ?? ""
+                        return txt.isEmpty ? "额度已刷新" : "额度已刷新：\(txt)"
+                    }
+                    return "额度获取失败: \(q?["error"] as? String ?? "未知错误")"
                 })
             }
+        }
+        if let acc = acc, acc.siteEnum == .google {
+            let defaultPlan = acc.googleApps.map { $0 == "antigravity" ? "AGY" : "Gemini" }.joined(separator: " / ")
+            let planFallback = defaultPlan.isEmpty ? "Google AI" : defaultPlan
+            let saveQuota: ([String: Any], String) -> Void = { [weak self] qDict, okLabel in
+                Backend.shared.call("set_quota", ["email": email, "quota": qDict]) { [weak self] res in
+                    self?.handle(res, okMsg: { _ in okLabel })
+                }
+            }
+            let runProbe = { [weak self] in
+                guard let self = self else { return }
+                let rtPath = AppPaths.ensureRuntimeCookie(email: email, sourcePath: acc.secret) ?? acc.secret
+                self.status = "正在通过隔离页读取 Gemini 实时用量: \(email)..."
+                GeminiUsageProbe.fetch(email: email, cookiePath: rtPath, defaultPlan: planFallback) { [weak self] qDict, _ in
+                    guard let self = self else { return }
+                    if let qDict = qDict {
+                        let txt = qDict["text"] as? String ?? ""
+                        saveQuota(qDict, "Gemini 额度已刷新：\(txt)")
+                    } else {
+                        runBackend()
+                    }
+                }
+            }
+            if let s = BrowserPool.shared.session(for: email), !s.isBlank {
+                let cur = s.currentURL.lowercased()
+                if cur.contains("gemini.google.com/usage") || cur.contains("one.google.com/ai") {
+                    GeminiUsageProbe.extractFromWebView(s.webView) { [weak self] parsed in
+                        guard let self = self else { return }
+                        if let parsed = parsed, parsed["loginExpired"] as? Bool == true {
+                            self.busy = false
+                            self.status = "Google 登录态已失效"
+                            return
+                        }
+                        if let parsed = parsed,
+                           let qDict = GeminiUsageProbe.buildQuotaDict(from: parsed, defaultPlan: planFallback) {
+                            let txt = qDict["text"] as? String ?? ""
+                            s.autoPersistCookiesOnly {
+                                saveQuota(qDict, "已从当前页面读取额度：\(txt)")
+                            }
+                            return
+                        }
+                        s.autoPersistCookiesOnly { runProbe() }
+                    }
+                    return
+                }
+                s.autoPersistCookiesOnly { runProbe() }
+                return
+            }
+            runProbe()
+            return
         }
         if let s = BrowserPool.shared.session(for: email), !s.isBlank {
             s.autoPersistCookiesOnly { runBackend() }
@@ -247,7 +469,47 @@ class VM: ObservableObject {
         }
     }
 
+    func applyLiveGoogleUsage(email: String, parsed: [String: Any]) {
+        guard let acc = accounts.first(where: { $0.email == email }), acc.siteEnum == .google else { return }
+        if parsed["loginExpired"] as? Bool == true { return }
+        let defaultPlan = acc.googleApps.map { $0 == "antigravity" ? "AGY" : "Gemini" }.joined(separator: " / ")
+        let planFallback = defaultPlan.isEmpty ? "Google AI" : defaultPlan
+        guard let qDict = GeminiUsageProbe.buildQuotaDict(from: parsed, defaultPlan: planFallback) else { return }
+        Backend.shared.call("set_quota", ["email": email, "quota": qDict]) { [weak self] res in
+            guard let self = self else { return }
+            if case .success(let obj) = res, let q = obj["quotas"] as? [String: Any] {
+                self.applyQuotas(q)
+                if let txt = qDict["text"] as? String, !txt.isEmpty {
+                    self.status = "已自动更新 Gemini 额度：\(txt)"
+                }
+            }
+        }
+    }
+
+    func saveManualQuota(email: String, plan: String, text: String, percent: Int?, detail: String,
+                         completion: ((Bool, String?) -> Void)? = nil) {
+        var qDict: [String: Any] = [
+            "source": "manual",
+            "plan": plan.trimmingCharacters(in: .whitespacesAndNewlines),
+            "text": text.trimmingCharacters(in: .whitespacesAndNewlines),
+            "detail": detail.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let p = percent { qDict["percent"] = max(0, min(100, p)) }
+        Backend.shared.call("set_quota", ["email": email, "quota": qDict]) { [weak self] res in
+            guard let self = self else { return }
+            self.handle(res, okMsg: { _ in "已保存额度记录" })
+            if case .success(let obj) = res, obj["ok"] as? Bool == true {
+                completion?(true, nil)
+            } else {
+                completion?(false, "保存失败")
+            }
+        }
+    }
+
     func syncQuotaSilently(email: String) {
+        if let acc = accounts.first(where: { $0.email == email }), !acc.supportsQuota {
+            return
+        }
         let runBackend = { [weak self] in
             Backend.shared.call("quota", ["email": email]) { [weak self] res in
                 guard let self = self else { return }
@@ -344,15 +606,23 @@ class VM: ObservableObject {
         urlText = ""
         status = "正在打开持久化隔离页: \(email)..."
         let runtimePath = AppPaths.ensureRuntimeCookie(email: email, sourcePath: acc.secret)
+        let accSite = acc.siteEnum
+        let defaultURL = acc.resolvedHomeUrl.isEmpty ? nil : acc.resolvedHomeUrl
         BrowserPool.shared.open(
             email: email, cookiePath: runtimePath ?? acc.secret,
+            site: accSite.rawValue,
+            defaultURL: defaultURL,
             initialURL: initialURL,
             onDone: { [weak self] ok in
                 guard let self = self else { return }
                 self.busy = false
-                self.status = ok ? "已打开 \(email) · muse.ai 已登录" : "已打开 \(email) · 未检测到登录态"
+                if accSite == .mail {
+                    self.status = ok ? "已打开 \(email)" : "已打开 \(email) · 请确认登录态"
+                } else {
+                    self.status = ok ? "已打开 \(email) · \(accSite.displayName) 已登录" : "已打开 \(email) · 未检测到 \(accSite.displayName) 登录态"
+                }
                 self.activeSessionKey = email
-                if ok { self.syncQuotaSilently(email: email) }
+                if ok && acc.supportsQuota { self.syncQuotaSilently(email: email) }
                 Backend.shared.call("touch", ["email": email]) { [weak self] res in
                     guard let self = self else { return }
                     if case .success(let obj) = res,
@@ -380,6 +650,9 @@ class VM: ObservableObject {
             },
             onStatus: { [weak self] msg in
                 self?.status = msg
+            },
+            onGoogleUsageExtracted: { [weak self] parsed in
+                self?.applyLiveGoogleUsage(email: email, parsed: parsed)
             }
         )
     }
@@ -401,13 +674,17 @@ class VM: ObservableObject {
 
     func openInEgo(email: String? = nil) {
         guard let targetEmail = email ?? selected, !busy else { return }
+        let accSite = accounts.first(where: { $0.email == targetEmail })?.siteEnum ?? .muse
         busy = true
-        status = "正在将最新 Cookie 与设备 ID 同步至 ego lite: \(targetEmail)..."
+        status = accSite == .muse
+            ? "正在将最新 Cookie 与设备 ID 同步至 ego lite: \(targetEmail)..."
+            : "正在将最新 Cookie 同步至 ego lite: \(targetEmail)..."
         flushLiveCookies(email: targetEmail) { [weak self] in
             Backend.shared.call("open", ["email": targetEmail]) { [weak self] res in
                 self?.handle(res, okMsg: { obj in
                     let ok = obj["loginOk"] as? Bool ?? false
-                    return ok ? "当前 Cookie 已注入 ego · muse.ai 已登录" : "当前 Cookie 已注入 ego · 未检测到登录态"
+                    let label = accSite == .mail ? "页面" : accSite.displayName
+                    return ok ? "当前 Cookie 已注入 ego · \(label) 已登录" : "当前 Cookie 已注入 ego · 未检测到登录态"
                 })
             }
         }
@@ -423,11 +700,117 @@ class VM: ObservableObject {
         selected = email
         if activeSessionKey == email { activeSessionKey = nil }
         status = "正在清空隔离态并重导 Cookie: \(email)..."
-        BrowserPool.shared.resetStore(for: email, sourceCookiePath: acc.secret) { [weak self] in
+        BrowserPool.shared.resetStore(for: email, sourceCookiePath: acc.secret, site: acc.siteEnum.rawValue) { [weak self] in
             guard let self = self else { return }
             self.cookieRevision += 1
             self.busy = false
             self.openInternal()
+        }
+    }
+
+    func setSite(email: String, site: AccountSite, homeUrl: String? = nil, apps: [String]? = nil,
+                 completion: ((Bool) -> Void)? = nil) {
+        if let idx = accounts.firstIndex(where: { $0.email == email }) {
+            accounts[idx].site = site.rawValue
+            accounts[idx].effectiveSite = site.rawValue
+            if let a = apps { accounts[idx].googleApps = a }
+            else if site != .google { accounts[idx].googleApps = [] }
+            if let hu = homeUrl { accounts[idx].homeUrl = hu }
+        }
+        var args: [String: Any] = ["email": email, "site": site.rawValue]
+        if let hu = homeUrl { args["homeUrl"] = hu }
+        if let a = apps { args["apps"] = a }
+        Backend.shared.call("set_site", args) { [weak self] res in
+            guard let self = self else { return }
+            self.handle(res, okMsg: { _ in
+                if let a = apps, site == .google {
+                    let lbl = a.map { $0 == "antigravity" ? "AGY" : "Gemini" }.joined(separator: " / ")
+                    return lbl.isEmpty ? "已清除细分标签" : "已更新细分标签：\(lbl)"
+                }
+                return "已将「\(email)」移至 \(site.displayName) 分组"
+            })
+            if case .success(let obj) = res, obj["ok"] as? Bool == true {
+                completion?(true)
+            } else {
+                completion?(false)
+            }
+        }
+    }
+
+    func duplicateAccount(sourceEmail: String, newEmail: String, name: String,
+                          site: AccountSite, apps: [String], homeUrl: String,
+                          completion: ((Bool, String?) -> Void)? = nil) {
+        let trimmedEmail = newEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty else {
+            completion?(false, "新账号标识不能为空")
+            return
+        }
+        guard !accounts.contains(where: { $0.email.caseInsensitiveCompare(trimmedEmail) == .orderedSame }) else {
+            completion?(false, "账号标识已存在：\(trimmedEmail)")
+            return
+        }
+        guard !busy else {
+            completion?(false, "当前正在执行其他操作，请稍候")
+            return
+        }
+        busy = true
+        status = "正在复制账号: \(trimmedEmail)..."
+        flushLiveCookies(email: sourceEmail) { [weak self] in
+            guard let self = self else { return }
+            var args: [String: Any] = [
+                "email": sourceEmail,
+                "newEmail": trimmedEmail,
+                "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+                "site": site.rawValue,
+                "homeUrl": homeUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            ]
+            if site == .google { args["apps"] = apps }
+            Backend.shared.call("duplicate", args) { [weak self] res in
+                guard let self = self else { return }
+                self.busy = false
+                switch res {
+                case .success(let obj):
+                    if obj["ok"] as? Bool == true {
+                        if let list = obj["accounts"] as? [[String: Any]] {
+                            self.applyAccounts(list)
+                        }
+                        self.selected = trimmedEmail
+                        self.cookieRevision += 1
+                        self.status = "已复制并创建新账号：\(trimmedEmail)"
+                        completion?(true, nil)
+                    } else {
+                        let msg = obj["error"] as? String ?? "复制失败"
+                        self.status = "复制失败: \(msg)"
+                        completion?(false, msg)
+                    }
+                case .failure(let e):
+                    self.status = "复制失败: \(e.localizedDescription)"
+                    completion?(false, e.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func toggleGoogleApp(email: String, app: String) {
+        guard let acc = accounts.first(where: { $0.email == email }) else { return }
+        var next = acc.googleApps
+        if let idx = next.firstIndex(of: app) {
+            next.remove(at: idx)
+        } else {
+            next.append(app)
+        }
+        setSite(email: email, site: .google, apps: next)
+    }
+
+    func openAccountURL(email: String, urlString: String, label: String) {
+        selected = email
+        if let s = BrowserPool.shared.session(for: email) {
+            activeSessionKey = email
+            if s.navigate(urlString) {
+                status = "已切换到 \(label)"
+            }
+        } else {
+            openInternal(initialURL: urlString)
         }
     }
 
@@ -477,13 +860,87 @@ class VM: ObservableObject {
         }
     }
 
-    func syncSelectedProfiles() {
+    func saveCookieDomains(_ rawText: String, completion: ((Bool, [String]?, String?) -> Void)? = nil) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion?(false, nil, "请至少填写一个域名，或填 * 表示全部域名")
+            return
+        }
+        Backend.shared.call("set_cookie_domains", ["domains": trimmed]) { [weak self] res in
+            guard let self = self else { return }
+            switch res {
+            case .success(let obj):
+                if obj["ok"] as? Bool == true {
+                    let ds = (obj["domains"] as? [String]) ?? self.cookieDomains
+                    self.cookieDomains = ds
+                    let label = ds == ["*"] ? "全部域名 (*)" : ds.joined(separator: ", ")
+                    self.status = "已保存 Cookie 域名：\(label)"
+                    completion?(true, ds, nil)
+                } else {
+                    let err = obj["error"] as? String ?? "保存失败"
+                    self.status = "保存域名失败: \(err)"
+                    completion?(false, nil, err)
+                }
+            case .failure(let e):
+                self.status = "调用失败: \(e.localizedDescription)"
+                completion?(false, nil, e.localizedDescription)
+            }
+        }
+    }
+
+    func exportSelectedProfilesCookies(domainsText: String, outputDir: String) {
         let ids = Array(selectedProfileIds)
         guard !ids.isEmpty, !busy else { return }
         busy = true
-        status = "正在同步 \(ids.count) 个 ego profile..."
-        Backend.shared.call("sync", ["profileIds": ids]) { [weak self] res in
+        status = "正在导出 \(ids.count) 个 ego profile 的 Cookie..."
+        Backend.shared.call("export_profiles", [
+            "profileIds": ids,
+            "domains": domainsText,
+            "outputDir": outputDir
+        ]) { [weak self] res in
             guard let self = self else { return }
+            self.busy = false
+            switch res {
+            case .success(let obj):
+                if obj["ok"] as? Bool == true {
+                    if let ds = obj["domains"] as? [String], !ds.isEmpty {
+                        self.cookieDomains = ds
+                    }
+                    let exported = obj["exported"] as? Int ?? 0
+                    let total = obj["total"] as? Int ?? ids.count
+                    let totalCookies = obj["totalCookies"] as? Int ?? 0
+                    let dirName = ((obj["outputDir"] as? String) ?? outputDir as String)
+                        .split(separator: "/").last.map(String.init) ?? outputDir
+                    if exported == 0 {
+                        let firstErr = (obj["results"] as? [[String: Any]])?
+                            .first(where: { ($0["ok"] as? Bool) != true })?["error"] as? String ?? "无匹配域名 cookie"
+                        self.status = "导出 0/\(total)（\(firstErr)）"
+                    } else {
+                        self.status = "已导出 \(exported)/\(total) 个 profile（共 \(totalCookies) 条 cookie）到 \(dirName)/"
+                    }
+                } else {
+                    self.status = "导出失败: " + (obj["error"] as? String ?? "未知错误")
+                }
+            case .failure(let e):
+                self.status = "调用失败: \(e.localizedDescription)"
+            }
+        }
+    }
+
+    func syncSelectedProfiles(domainsText: String? = nil, target: EgoSyncTarget = .muse) {
+        let ids = Array(selectedProfileIds)
+        guard !ids.isEmpty, !busy else { return }
+        busy = true
+        status = "正在同步 \(ids.count) 个 ego profile（\(target.displayName)）..."
+        var args: [String: Any] = ["profileIds": ids, "site": target.rawValue]
+        if let dt = domainsText, !dt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["domains"] = dt
+        }
+        Backend.shared.call("sync", args) { [weak self] res in
+            guard let self = self else { return }
+            if case .success(let obj) = res, let ds = obj["domains"] as? [String], !ds.isEmpty {
+                self.cookieDomains = ds
+            }
             self.handle(res, okMsg: { obj in
                 let added = obj["added"] as? Int ?? 0
                 let updated = obj["updated"] as? Int ?? 0
@@ -528,9 +985,11 @@ class VM: ObservableObject {
     }
 
     func promoteBlank(oldEmail: String, newEmail: String, customName: String,
+                      site: AccountSite = .muse, homeUrl: String = "", apps: [String] = [],
                       completion: ((Bool, String?) -> Void)? = nil) {
         let trimmedEmail = newEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHome = homeUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEmail.isEmpty else {
             completion?(false, "邮箱 / 账号标识不能为空")
             return
@@ -572,7 +1031,10 @@ class VM: ObservableObject {
                 "oldEmail": oldEmail,
                 "newEmail": trimmedEmail,
                 "secret": srcURL.path,
-                "name": trimmedName
+                "name": trimmedName,
+                "site": site.rawValue,
+                "homeUrl": trimmedHome,
+                "apps": apps
             ]
             Backend.shared.call("promote_blank", args) { [weak self] res in
                 guard let self = self else { return }
@@ -894,12 +1356,30 @@ struct AccountCard: View {
                                 .frame(maxWidth: 115, alignment: .leading)
                         }
                     }
-                    HStack(spacing: 6) {
-                        Text(isOpen ? "已开 · 内置页" : "未开")
+                    HStack(spacing: 4) {
+                        Text(isOpen ? "已开" : "未开")
                             .font(.system(size: 9.5))
                             .foregroundColor(isOpen ? .blue.opacity(0.8) : .secondary)
                             .fixedSize()
-                        if let q = quota, !q.listDisplayText.isEmpty {
+                        if acc.type != "blank" {
+                            if acc.siteEnum == .muse {
+                                cardBadge("Muse", color: AccountSite.muse.badgeColor)
+                            } else if acc.siteEnum == .google {
+                                if acc.googleApps.isEmpty {
+                                    cardBadge("Google", color: AccountSite.google.badgeColor)
+                                } else {
+                                    if acc.googleApps.contains("gemini") {
+                                        cardBadge("Gemini", color: Color(red: 0.43, green: 0.28, blue: 0.85))
+                                    }
+                                    if acc.googleApps.contains("antigravity") {
+                                        cardBadge("AGY", color: Color(red: 0.06, green: 0.56, blue: 0.50))
+                                    }
+                                }
+                            } else {
+                                cardBadge(acc.mailBadgeLabel, color: AccountSite.mail.badgeColor)
+                            }
+                        }
+                        if acc.supportsQuota, let q = quota, !q.listDisplayText.isEmpty {
                             Spacer(minLength: 4)
                             Text(q.listDisplayText)
                                 .font(.system(size: 9, weight: .medium))
@@ -929,6 +1409,16 @@ struct AccountCard: View {
                 onSelect()
             }
         }
+    }
+
+    private func cardBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 3.5))
+            .fixedSize()
     }
 
     private var quotaColor: Color {
@@ -962,14 +1452,21 @@ struct ContentView: View {
     @StateObject private var pool = BrowserPool.shared
     @State private var showImporter = false
     @State private var showProfilePicker = false
+    @State private var showWebDavSync = false
     @State private var sidebarVisible = true
     @State private var hadSessions = false
     @State private var nameDraft = ""
+    @State private var homeUrlDraft = ""
     @State private var deleteTarget: Account?
     @State private var resetTarget: Account?
     @State private var promoteTarget: Account?
     @State private var changeEmailTarget: Account?
+    @State private var duplicateTarget: Account?
+    @State private var manualQuotaTarget: Account?
+    @State private var showCookieManager = false
     @State private var searchText = ""
+    @State private var groupFilter: AccountGroupFilter = .all
+    @State private var googleSubFilter: GoogleSubFilter = .all
 
     var body: some View {
         VStack(spacing: 10) {
@@ -996,6 +1493,21 @@ struct ContentView: View {
                     .lineLimit(1)
                     .frame(maxWidth: 260, alignment: .trailing)
                 Button {
+                    showWebDavSync = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                        Text("同步")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.blue.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("WebDAV 加密同步（Mac ↔ Android）")
+                Button {
                     withAnimation { sidebarVisible.toggle() }
                 } label: {
                     Image(systemName: "sidebar.right")
@@ -1009,17 +1521,20 @@ struct ContentView: View {
             .padding(.horizontal, 12)
             .frame(height: 44)
             .glassPanel(corner: 14)
+            .layoutPriority(1)
 
             HStack(spacing: 10) {
-                leftPanel.frame(width: 272)
+                leftPanel.frame(width: 272).frame(maxHeight: .infinity)
                 centerPanel.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if sidebarVisible {
-                    sidebarPanel.frame(width: 224)
+                    sidebarPanel.frame(width: 224).frame(maxHeight: .infinity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(12)
         .frame(minWidth: 1040, minHeight: 680)
+        .clipped()
         .background(
             LinearGradient(
                 colors: [Color(red: 0.965, green: 0.968, blue: 1.0),
@@ -1050,10 +1565,12 @@ struct ContentView: View {
         }
         .onChange(of: vm.selected) { _ in
             nameDraft = vm.selectedAccount?.name ?? ""
+            homeUrlDraft = vm.selectedAccount?.homeUrl ?? ""
         }
         .onChange(of: vm.accounts) { _ in
-            if let acc = vm.selectedAccount, nameDraft != acc.name {
-                nameDraft = acc.name
+            if let acc = vm.selectedAccount {
+                if nameDraft != acc.name { nameDraft = acc.name }
+                if homeUrlDraft != acc.homeUrl { homeUrlDraft = acc.homeUrl }
             }
         }
         .fileImporter(
@@ -1071,11 +1588,26 @@ struct ContentView: View {
         .sheet(isPresented: $showProfilePicker) {
             ProfilePickerView(vm: vm)
         }
+        .sheet(isPresented: $showWebDavSync) {
+            WebDavSyncSheet(vm: vm)
+        }
         .sheet(item: $promoteTarget) { acc in
             PromoteBlankView(vm: vm, account: acc)
         }
         .sheet(item: $changeEmailTarget) { acc in
             ChangeEmailView(vm: vm, account: acc)
+        }
+        .sheet(item: $duplicateTarget) { acc in
+            DuplicateAccountView(vm: vm, source: acc)
+        }
+        .sheet(item: $manualQuotaTarget) { acc in
+            ManualQuotaSheet(vm: vm, account: acc, existing: vm.quotas[acc.email])
+        }
+        .sheet(isPresented: $showCookieManager) {
+            if let key = vm.activeSessionKey, let s = pool.session(for: key) {
+                let label = s.isBlank ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key)
+                CookieManagerView(vm: vm, session: s, title: label)
+            }
         }
         .alert("确认清空重登", isPresented: Binding(
             get: { resetTarget != nil },
@@ -1089,7 +1621,11 @@ struct ContentView: View {
             }
             Button("取消", role: .cancel) { resetTarget = nil }
         } message: {
-            Text("将清空「\(resetTarget?.name.isEmpty == false ? resetTarget!.name : (resetTarget?.email ?? ""))」的会话 Cookie 与缓存，保留设备 ID（hatch:debug:device-id 及设备凭证 Cookie），然后从原始 Cookie 文件重新注入并打开 muse.ai。")
+            if let t = resetTarget, t.siteEnum != .muse {
+                Text("将清空「\(t.name.isEmpty ? t.email : t.name)」的会话 Cookie、缓存与本地存储，然后从原始 Cookie 文件重新注入并打开 \(t.siteEnum.displayName)。")
+            } else {
+                Text("将清空「\(resetTarget?.name.isEmpty == false ? resetTarget!.name : (resetTarget?.email ?? ""))」的会话 Cookie 与缓存，保留设备 ID（hatch:debug:device-id 及设备凭证 Cookie），然后从原始 Cookie 文件重新注入并打开 muse.ai。")
+            }
         }
         .alert("确认删除账号", isPresented: Binding(
             get: { deleteTarget != nil },
@@ -1139,7 +1675,64 @@ struct ContentView: View {
                     .softField()
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 7)
+            .padding(.bottom, 6)
+
+            HStack(spacing: 4) {
+                ForEach(AccountGroupFilter.allCases) { f in
+                    let count = vm.accounts.filter { f.matches($0) }.count
+                    let active = groupFilter == f
+                    Button {
+                        groupFilter = f
+                        if f != .google { googleSubFilter = .all }
+                    } label: {
+                        Text(f == .all ? "全部" : "\(f.rawValue) \(count)")
+                            .font(.system(size: 9.5, weight: active ? .semibold : .regular))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(active ? Color.blue.opacity(0.12) : Color.gray.opacity(0.05))
+                            )
+                            .foregroundColor(active ? Color(red: 0.00, green: 0.42, blue: 0.88) : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, groupFilter == .google ? 4 : 7)
+
+            if groupFilter == .google {
+                let googleAccs = vm.accounts.filter { AccountGroupFilter.google.matches($0) }
+                HStack(spacing: 4) {
+                    ForEach(GoogleSubFilter.allCases) { sf in
+                        let cnt = googleAccs.filter { sf.matches($0) }.count
+                        let active = googleSubFilter == sf
+                        let tint: Color = {
+                            switch sf {
+                            case .gemini: return Color(red: 0.43, green: 0.28, blue: 0.85)
+                            case .antigravity: return Color(red: 0.06, green: 0.56, blue: 0.50)
+                            default: return Color(red: 0.00, green: 0.42, blue: 0.88)
+                            }
+                        }()
+                        Button {
+                            googleSubFilter = sf
+                        } label: {
+                            Text(sf == .all ? "全部" : "\(sf.rawValue) \(cnt)")
+                                .font(.system(size: 9, weight: active ? .semibold : .regular))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 20)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(active ? tint.opacity(0.13) : Color.gray.opacity(0.04))
+                                )
+                                .foregroundColor(active ? tint : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 7)
+            }
 
             HStack(spacing: 4) {
                 Text("保活").font(.system(size: 10)).foregroundColor(.secondary).fixedSize()
@@ -1175,9 +1768,11 @@ struct ContentView: View {
             ScrollView {
                 LazyVStack(spacing: 5) {
                     ForEach(vm.accounts.filter { acc in
-                        searchText.isEmpty
-                            || acc.name.localizedCaseInsensitiveContains(searchText)
-                            || acc.email.localizedCaseInsensitiveContains(searchText)
+                        groupFilter.matches(acc)
+                            && (groupFilter != .google || googleSubFilter.matches(acc))
+                            && (searchText.isEmpty
+                                || acc.name.localizedCaseInsensitiveContains(searchText)
+                                || acc.email.localizedCaseInsensitiveContains(searchText))
                     }) { acc in
                         let selectAccount = {
                             vm.selected = acc.email
@@ -1206,10 +1801,42 @@ struct ContentView: View {
                                 selectAccount()
                                 vm.openInternal()
                             }
+                            if pool.session(for: acc.email) != nil {
+                                Button("释放实例") {
+                                    pool.release(acc.email)
+                                    if vm.activeSessionKey == acc.email {
+                                        vm.activeSessionKey = nil
+                                    }
+                                    vm.status = "已释放 \(acc.name.isEmpty ? acc.email : acc.name)"
+                                }
+                            }
                             if acc.type == "cookie" || acc.type == "profile" {
                                 Button("当前 Cookie 注入 ego") {
                                     selectAccount()
                                     vm.openInEgo(email: acc.email)
+                                }
+                            }
+                            if acc.type == "cookie" && acc.siteEnum == .google {
+                                Divider()
+                                Button("打开 Gemini") {
+                                    vm.openAccountURL(email: acc.email, urlString: "https://gemini.google.com/app", label: "Gemini")
+                                }
+                                Button("打开 Antigravity") {
+                                    vm.openAccountURL(email: acc.email, urlString: "https://antigravity.google.com/", label: "Antigravity")
+                                }
+                                Button("打开 Gmail") {
+                                    vm.openAccountURL(email: acc.email, urlString: "https://mail.google.com/", label: "Gmail")
+                                }
+                            } else if acc.type == "cookie" && acc.siteEnum == .mail {
+                                Divider()
+                                Button("打开 163 邮箱") {
+                                    vm.openAccountURL(email: acc.email, urlString: "https://mail.163.com/", label: "163 邮箱")
+                                }
+                                Button("打开 Gmail") {
+                                    vm.openAccountURL(email: acc.email, urlString: "https://mail.google.com/", label: "Gmail")
+                                }
+                                Button("打开 Outlook") {
+                                    vm.openAccountURL(email: acc.email, urlString: "https://outlook.live.com/mail/", label: "Outlook")
                                 }
                             }
                             if acc.type == "cookie" {
@@ -1218,8 +1845,10 @@ struct ContentView: View {
                                     selectAccount()
                                     resetTarget = acc
                                 }
-                                Button("刷额度") {
-                                    vm.refreshQuota(email: acc.email)
+                                if acc.supportsQuota {
+                                    Button("刷额度") {
+                                        vm.refreshQuota(email: acc.email)
+                                    }
                                 }
                                 Button("导出 Cookie 文件") {
                                     exportCookieFile(email: acc.email, session: pool.session(for: acc.email))
@@ -1235,12 +1864,49 @@ struct ContentView: View {
                                     }
                                 }
                             }
+                            if acc.type != "blank" {
+                                Menu("分组（当前：\(acc.siteEnum.displayName)）") {
+                                    ForEach(AccountSite.allCases) { s in
+                                        Button {
+                                            vm.setSite(email: acc.email, site: s)
+                                        } label: {
+                                            Text(acc.siteEnum == s ? "✓ \(s.displayName)" : s.displayName)
+                                        }
+                                    }
+                                }
+                                if acc.siteEnum == .google {
+                                    Menu("细分标签（Gemini / AGY）") {
+                                        Button(acc.googleApps.contains("gemini") ? "✓ Gemini" : "Gemini") {
+                                            vm.toggleGoogleApp(email: acc.email, app: "gemini")
+                                        }
+                                        Button(acc.googleApps.contains("antigravity") ? "✓ AGY" : "AGY") {
+                                            vm.toggleGoogleApp(email: acc.email, app: "antigravity")
+                                        }
+                                        Divider()
+                                        Button("同时标记 Gemini + AGY") {
+                                            vm.setSite(email: acc.email, site: .google, apps: ["gemini", "antigravity"])
+                                        }
+                                        Button("仅 Gemini") {
+                                            vm.setSite(email: acc.email, site: .google, apps: ["gemini"])
+                                        }
+                                        Button("仅 AGY") {
+                                            vm.setSite(email: acc.email, site: .google, apps: ["antigravity"])
+                                        }
+                                        Button("清空细分标签") {
+                                            vm.setSite(email: acc.email, site: .google, apps: [])
+                                        }
+                                    }
+                                }
+                            }
                             Divider()
                             Button("修改备注名") {
                                 selectAccount()
                                 withAnimation { sidebarVisible = true }
                             }
                             if acc.type != "blank" {
+                                Button("复制账号") {
+                                    duplicateTarget = acc
+                                }
                                 Button("修改邮箱") {
                                     selectAccount()
                                     changeEmailTarget = acc
@@ -1279,7 +1945,7 @@ struct ContentView: View {
                         .pillButton()
                         .disabled(vm.busy)
                 }
-                Button("从 ego 同步已登录账号") {
+                Button("从 ego 同步 / 导出 Cookie") {
                     vm.loadEgoProfiles()
                     showProfilePicker = true
                 }
@@ -1299,7 +1965,7 @@ struct ContentView: View {
                 SessionToolbarView(
                     session: s,
                     title: key.hasPrefix("__blank_") ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key),
-                    onExport: { exportCookieFile(email: key, session: s) },
+                    onCookieManager: { showCookieManager = true },
                     onPromote: {
                         if let acc = vm.accounts.first(where: { $0.email == key }) {
                             promoteTarget = acc
@@ -1351,7 +2017,7 @@ struct ContentView: View {
     }
 
     private var sidebarPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("账号信息").font(.system(size: 12.5, weight: .semibold))
                 Spacer()
@@ -1359,6 +2025,7 @@ struct ContentView: View {
             .padding(.horizontal, 12)
             .padding(.top, 12)
             if let acc = vm.selectedAccount {
+                ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 12) {
                     let runtimePath = runtimeCookiePath(for: acc)
                     VStack(alignment: .leading, spacing: 4) {
@@ -1382,40 +2049,175 @@ struct ContentView: View {
                         Text(acc.type == "blank" ? "空白页（无邮箱）" : acc.email)
                             .font(.system(size: 11)).textSelection(.enabled)
                             .lineLimit(1).truncationMode(.middle)
+                        if !acc.createdBy.isEmpty {
+                            Text("创建来源：\(acc.createdBy)")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Text("额度").font(.system(size: 10)).foregroundColor(.secondary)
-                            if let q = vm.quotas[acc.email], !q.plan.isEmpty {
-                                Text(q.plan).font(.system(size: 9.5)).foregroundColor(.secondary)
-                                    .lineLimit(1)
+                    if acc.type != "blank" {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("分组").font(.system(size: 10)).foregroundColor(.secondary)
+                            HStack(spacing: 4) {
+                                ForEach(AccountSite.allCases) { s in
+                                    let active = acc.siteEnum == s
+                                    Button(s.displayName) {
+                                        vm.setSite(email: acc.email, site: s)
+                                    }
+                                    .font(.system(size: 10, weight: active ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 23)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(active ? s.badgeColor.opacity(0.14) : Color.gray.opacity(0.06))
+                                    )
+                                    .foregroundColor(active ? s.badgeColor : .secondary)
+                                    .buttonStyle(.plain)
+                                    .help("移至 \(s.displayName) 分组")
+                                }
                             }
-                            Spacer(minLength: 2)
+                        }
+                        if acc.siteEnum == .google {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("细分标签（可多选）").font(.system(size: 10)).foregroundColor(.secondary)
+                                HStack(spacing: 5) {
+                                    let hasGem = acc.googleApps.contains("gemini")
+                                    let hasAgy = acc.googleApps.contains("antigravity")
+                                    let gemColor = Color(red: 0.43, green: 0.28, blue: 0.85)
+                                    let agyColor = Color(red: 0.06, green: 0.56, blue: 0.50)
+                                    Button(hasGem ? "✓ Gemini" : "Gemini") {
+                                        vm.toggleGoogleApp(email: acc.email, app: "gemini")
+                                    }
+                                    .font(.system(size: 10, weight: hasGem ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 22)
+                                    .background(RoundedRectangle(cornerRadius: 5).fill(hasGem ? gemColor.opacity(0.14) : Color.gray.opacity(0.06)))
+                                    .foregroundColor(hasGem ? gemColor : .secondary)
+                                    .buttonStyle(.plain)
+
+                                    Button(hasAgy ? "✓ AGY" : "AGY") {
+                                        vm.toggleGoogleApp(email: acc.email, app: "antigravity")
+                                    }
+                                    .font(.system(size: 10, weight: hasAgy ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 22)
+                                    .background(RoundedRectangle(cornerRadius: 5).fill(hasAgy ? agyColor.opacity(0.14) : Color.gray.opacity(0.06)))
+                                    .foregroundColor(hasAgy ? agyColor : .secondary)
+                                    .buttonStyle(.plain)
+                                }
+                            }
                             if acc.type == "cookie" {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("快捷打开").font(.system(size: 10)).foregroundColor(.secondary)
+                                    HStack(spacing: 4) {
+                                        Button("Gemini") {
+                                            vm.openAccountURL(email: acc.email, urlString: "https://gemini.google.com/app", label: "Gemini")
+                                        }
+                                        .pillButton(primary: true).frame(maxWidth: .infinity)
+                                        Button("AGY") {
+                                            vm.openAccountURL(email: acc.email, urlString: "https://antigravity.google.com/", label: "Antigravity")
+                                        }
+                                        .pillButton().frame(maxWidth: .infinity)
+                                        Button("Gmail") {
+                                            vm.openAccountURL(email: acc.email, urlString: "https://mail.google.com/", label: "Gmail")
+                                        }
+                                        .pillButton().frame(maxWidth: .infinity)
+                                    }
+                                }
+                            }
+                        } else if acc.siteEnum == .mail && acc.type == "cookie" {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("快捷打开").font(.system(size: 10)).foregroundColor(.secondary)
+                                HStack(spacing: 4) {
+                                    Button("163") {
+                                        vm.openAccountURL(email: acc.email, urlString: "https://mail.163.com/", label: "163 邮箱")
+                                    }
+                                    .pillButton(primary: acc.resolvedHomeUrl.contains("163.com")).frame(maxWidth: .infinity)
+                                    Button("Gmail") {
+                                        vm.openAccountURL(email: acc.email, urlString: "https://mail.google.com/", label: "Gmail")
+                                    }
+                                    .pillButton().frame(maxWidth: .infinity)
+                                    Button("Outlook") {
+                                        vm.openAccountURL(email: acc.email, urlString: "https://outlook.live.com/mail/", label: "Outlook")
+                                    }
+                                    .pillButton().frame(maxWidth: .infinity)
+                                    Button("QQ") {
+                                        vm.openAccountURL(email: acc.email, urlString: "https://mail.qq.com/", label: "QQ 邮箱")
+                                    }
+                                    .pillButton().frame(maxWidth: .infinity)
+                                }
+                            }
+                        }
+                        if acc.siteEnum != .muse {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("默认网址（留空自动识别）").font(.system(size: 10)).foregroundColor(.secondary)
+                                HStack(spacing: 5) {
+                                    TextField(acc.resolvedHomeUrl.isEmpty ? "如 https://mail.google.com/" : acc.resolvedHomeUrl,
+                                              text: $homeUrlDraft,
+                                              onCommit: { vm.setSite(email: acc.email, site: acc.siteEnum, homeUrl: homeUrlDraft) })
+                                        .softField()
+                                    Button("保存") {
+                                        vm.setSite(email: acc.email, site: acc.siteEnum, homeUrl: homeUrlDraft)
+                                    }
+                                    .pillButton(primary: true)
+                                }
+                            }
+                        }
+                    }
+                    if acc.supportsQuota {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Text("额度").font(.system(size: 10)).foregroundColor(.secondary)
+                                if let q = vm.quotas[acc.email], !q.plan.isEmpty {
+                                    Text(q.plan).font(.system(size: 9.5)).foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 2)
                                 Button("刷额度") { vm.refreshQuota(email: acc.email) }
                                     .pillButton().fixedSize()
                             }
-                        }
-                        if let q = vm.quotas[acc.email] {
-                            Text(q.text.isEmpty ? "未获取" : q.text)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(quotaColor(q))
-                            if let p = q.percent {
-                                Text("剩余额度 \(p)%")
-                                    .font(.system(size: 10, weight: .medium))
+                            if let q = vm.quotas[acc.email] {
+                                Text(q.text.isEmpty ? "未获取" : q.text)
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(quotaColor(q))
+                                if let p = q.percent {
+                                    Text("剩余额度 \(p)%")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(quotaColor(q))
+                                }
+                                if !q.detail.isEmpty {
+                                    Text(q.detail).font(.system(size: 9.5)).foregroundColor(.secondary)
+                                        .lineLimit(3)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                if !q.extra.isEmpty {
+                                    Text(q.extra.hasPrefix("周剩 ") ? "每周剩余：\(q.extra.dropFirst(3))" : "额外额度：\(q.extra)")
+                                        .font(.system(size: 9.5)).foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                }
+                            } else {
+                                Text("点「刷额度」获取")
+                                    .font(.system(size: 10.5)).foregroundColor(.secondary)
                             }
-                            if !q.detail.isEmpty {
-                                Text(q.detail).font(.system(size: 9.5)).foregroundColor(.secondary)
+                            if acc.siteEnum == .google {
+                                HStack(spacing: 4) {
+                                    Button("Gemini用量") {
+                                        vm.openAccountURL(email: acc.email, urlString: "https://gemini.google.com/usage", label: "Gemini 用量")
+                                    }
+                                    .pillButton().fixedSize()
+                                    Button("AI额度") {
+                                        vm.openAccountURL(email: acc.email, urlString: "https://one.google.com/ai/activity", label: "Google AI 额度")
+                                    }
+                                    .pillButton().fixedSize()
+                                    Spacer(minLength: 0)
+                                    Button("记录") {
+                                        manualQuotaTarget = acc
+                                    }
+                                    .pillButton().fixedSize()
+                                    .help("手动记录当前剩余额度或套餐")
+                                }
                             }
-                            if !q.extra.isEmpty {
-                                Text("额外额度：\(q.extra)")
-                                    .font(.system(size: 9.5)).foregroundColor(.secondary)
-                                    .lineLimit(2)
-                            }
-                        } else {
-                            Text(acc.type == "cookie" ? "点「刷额度」获取" : "无 cookie，无额度")
-                                .font(.system(size: 10.5)).foregroundColor(.secondary)
                         }
                     }
                     VStack(alignment: .leading, spacing: 3) {
@@ -1425,19 +2227,30 @@ struct ContentView: View {
                             if acc.type == "cookie" {
                                 Button("清空重登") { resetTarget = acc }
                                     .destructiveButton().fixedSize()
-                                    .help("清空会话 Cookie 与缓存（保留设备 ID），从原始 Cookie 文件重新注入并打开")
+                                    .help(acc.siteEnum == .muse
+                                        ? "清空会话 Cookie 与缓存（保留设备 ID），从原始 Cookie 文件重新注入并打开"
+                                        : "清空会话 Cookie 与缓存，从原始 Cookie 文件重新注入并打开 \(acc.siteEnum.displayName)")
                             }
                         }
                         if acc.type == "cookie",
                            let path = runtimePath ?? (acc.secret.isEmpty ? nil : acc.secret) {
                             let cookies = IsolatedCookie.load(path: path)
-                            if let dev = IsolatedCookie.deviceExpiry(path: path) {
+                            if acc.siteEnum == .muse, let dev = IsolatedCookie.deviceExpiry(path: path) {
                                 Text(dateFormatter.string(from: dev.date))
                                     .font(.system(size: 11))
                                 Text(remainingText(dev.date))
                                     .font(.system(size: 10, weight: .medium))
                                     .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
                                 Text("设备凭证 \(dev.name)")
+                                    .font(.system(size: 9.5)).foregroundColor(.secondary)
+                            } else if acc.siteEnum == .google,
+                                      let cred = IsolatedCookie.googleLoginExpiry(path: path) {
+                                Text(dateFormatter.string(from: cred.date))
+                                    .font(.system(size: 11))
+                                Text(remainingText(cred.date))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(acc.siteEnum.badgeColor)
+                                Text("Google 凭证 \(cred.name)")
                                     .font(.system(size: 9.5)).foregroundColor(.secondary)
                             } else if let exp = IsolatedCookie.earliestExpiry(path: path) {
                                 Text(dateFormatter.string(from: exp))
@@ -1480,6 +2293,14 @@ struct ContentView: View {
                             .pillButton()
                         }
                     }
+                    if acc.type != "blank" {
+                        Button {
+                            duplicateTarget = acc
+                        } label: {
+                            Text("复制账号").frame(maxWidth: .infinity)
+                        }
+                        .pillButton()
+                    }
                     Button {
                         deleteTarget = acc
                     } label: {
@@ -1488,18 +2309,23 @@ struct ContentView: View {
                     .destructiveButton()
                 }
                 .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Text("未选择账号")
                     .font(.system(size: 11)).foregroundColor(.secondary)
                     .padding(.horizontal, 12)
+                Spacer()
             }
-            Spacer()
             Text("隔离数据独立保存，不碰 ego profile")
                 .font(.system(size: 9.5)).foregroundColor(.secondary)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
         }
+        .frame(maxHeight: .infinity)
         .glassPanel()
+        .clipShape(RoundedRectangle(cornerRadius: 16))
     }
 
     private var dateFormatter: DateFormatter = {
@@ -1562,11 +2388,14 @@ struct ContentView: View {
 struct ProfilePickerView: View {
     @ObservedObject var vm: VM
     @Environment(\.presentationMode) private var presentationMode
+    @State private var domainsDraft = ""
+    @State private var domainError: String?
+    @State private var syncTarget: EgoSyncTarget = .muse
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
-                Text("从 ego 同步已登录账号").font(.system(size: 13, weight: .semibold))
+                Text("从 ego 同步 / 导出 Cookie").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if !vm.egoProfiles.isEmpty {
                     Button(vm.selectedProfileIds.count == vm.egoProfiles.count ? "取消全选" : "全选") {
@@ -1583,6 +2412,7 @@ struct ProfilePickerView: View {
             }
             if vm.egoProfiles.isEmpty {
                 Text("未获取到 profile").font(.system(size: 11)).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 ScrollView {
                     VStack(spacing: 5) {
@@ -1609,20 +2439,166 @@ struct ProfilePickerView: View {
                     }
                 }
             }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("提取域名（逗号分隔，* 为全部）")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("Muse") {
+                        domainsDraft = EgoSyncTarget.muse.defaultDomainsText
+                        syncTarget = .muse
+                        saveDomains(showFeedback: false)
+                    }
+                    .font(.system(size: 9.5)).buttonStyle(.plain)
+                    .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98))
+                    Button("Gemini") {
+                        domainsDraft = EgoSyncTarget.gemini.defaultDomainsText
+                        syncTarget = .gemini
+                        saveDomains(showFeedback: false)
+                    }
+                    .font(.system(size: 9.5)).buttonStyle(.plain)
+                    .foregroundColor(AccountSite.google.badgeColor)
+                    Button("AGY") {
+                        domainsDraft = EgoSyncTarget.antigravity.defaultDomainsText
+                        syncTarget = .antigravity
+                        saveDomains(showFeedback: false)
+                    }
+                    .font(.system(size: 9.5)).buttonStyle(.plain)
+                    .foregroundColor(Color(red: 0.06, green: 0.56, blue: 0.50))
+                    Button("Mail") {
+                        domainsDraft = "163.com, 126.com, qq.com, live.com, outlook.com, icloud.com, google.com"
+                        saveDomains(showFeedback: false)
+                    }
+                    .font(.system(size: 9.5)).buttonStyle(.plain)
+                    .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98))
+                    Button("全部") {
+                        domainsDraft = "*"
+                        saveDomains(showFeedback: false)
+                    }
+                    .font(.system(size: 9.5)).buttonStyle(.plain)
+                    .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98))
+                }
+                HStack(spacing: 5) {
+                    TextField("例如 muse.ai, meta.com, google.com 或 *", text: $domainsDraft)
+                        .softField()
+                        .onSubmit { saveDomains(showFeedback: true) }
+                    Button("保存") { saveDomains(showFeedback: true) }
+                        .pillButton()
+                }
+                if let err = domainError {
+                    Text(err)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+                } else {
+                    Text("按子域名匹配；Gemini / AGY 同步后自动归入 Google 分组。「直接导出」跳过登录探测，适合导出邮箱 Cookie。")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(9)
+            .background(RoundedRectangle(cornerRadius: 9).fill(Color.gray.opacity(0.06)))
+
             HStack(spacing: 6) {
                 Button("刷新列表") { vm.loadEgoProfiles() }.pillButton()
+                Picker("", selection: $syncTarget) {
+                    ForEach(EgoSyncTarget.allCases) { t in
+                        Text(t.shortLabel).tag(t)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 82)
                 Spacer()
                 Button("取消") { presentationMode.wrappedValue.dismiss() }.pillButton()
-                Button("同步选中 (\(vm.selectedProfileIds.count))") {
-                    vm.syncSelectedProfiles()
-                    presentationMode.wrappedValue.dismiss()
+                Button("直接导出 (\(vm.selectedProfileIds.count))") {
+                    chooseFolderAndExport()
+                }
+                .pillButton()
+                .disabled(vm.selectedProfileIds.isEmpty || vm.busy)
+                .help("按上方域名直接从 ego Cookie 库导出到指定文件夹，不探测登录态")
+                Button("同步 \(syncTarget.shortLabel) (\(vm.selectedProfileIds.count))") {
+                    saveAndSyncTarget()
                 }
                 .pillButton(primary: true)
                 .disabled(vm.selectedProfileIds.isEmpty || vm.busy)
             }
         }
         .padding(14)
-        .frame(width: 340, height: 380)
+        .frame(width: 500, height: 480)
+        .onAppear {
+            domainsDraft = vm.cookieDomains.joined(separator: ", ")
+        }
+        .onChange(of: vm.cookieDomains) { ds in
+            if domainsDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                domainsDraft = ds.joined(separator: ", ")
+            }
+        }
+    }
+
+    private func saveDomains(showFeedback: Bool) {
+        domainError = nil
+        let raw = domainsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            domainError = "请至少填写一个域名，或填 * 表示全部域名"
+            return
+        }
+        vm.saveCookieDomains(raw) { ok, ds, err in
+            if ok, let ds = ds {
+                domainsDraft = ds.joined(separator: ", ")
+                if showFeedback { domainError = nil }
+            } else {
+                domainError = err ?? "保存失败"
+            }
+        }
+    }
+
+    private func saveAndSyncTarget() {
+        domainError = nil
+        let raw = domainsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            domainError = "请至少填写一个域名，或填 * 表示全部域名"
+            return
+        }
+        vm.saveCookieDomains(raw) { ok, ds, err in
+            if ok {
+                let finalDraft = (ds ?? vm.cookieDomains).joined(separator: ", ")
+                vm.syncSelectedProfiles(domainsText: finalDraft, target: syncTarget)
+                presentationMode.wrappedValue.dismiss()
+            } else {
+                domainError = err ?? "保存失败"
+            }
+        }
+    }
+
+    private func chooseFolderAndExport() {
+        domainError = nil
+        let raw = domainsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            domainError = "请至少填写一个域名，或填 * 表示全部域名"
+            return
+        }
+        vm.saveCookieDomains(raw) { ok, ds, err in
+            guard ok else {
+                domainError = err ?? "保存失败"
+                return
+            }
+            let finalDraft = (ds ?? vm.cookieDomains).joined(separator: ", ")
+            let panel = NSOpenPanel()
+            panel.title = "选择 Cookie 导出目录"
+            panel.prompt = "导出到此目录"
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.canCreateDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            panel.begin { resp in
+                guard resp == .OK, let dirURL = panel.url else { return }
+                vm.exportSelectedProfilesCookies(domainsText: finalDraft, outputDir: dirURL.path)
+                presentationMode.wrappedValue.dismiss()
+            }
+        }
     }
 }
 
@@ -1632,13 +2608,16 @@ struct PromoteBlankView: View {
     @Environment(\.presentationMode) private var presentationMode
     @State private var emailDraft = ""
     @State private var nameDraft = ""
+    @State private var siteChoice: AccountSite = .muse
+    @State private var googleAppsChoice: Set<String> = []
+    @State private var homeUrlDraft = ""
     @State private var errorMsg: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("改邮箱并转为正式账号")
                 .font(.system(size: 13.5, weight: .semibold))
-            Text("将当前空白隔离页的 Cookie 与 localStorage（muse.ai）保存为正式持久化账号，后续自动落盘到 data/cookies/ 与 data/runtime_cookies/。")
+            Text("将当前空白隔离页的 Cookie 保存为正式持久化账号，后续自动落盘到 data/cookies/ 与 data/runtime_cookies/。")
                 .font(.system(size: 10.5))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1655,6 +2634,60 @@ struct PromoteBlankView: View {
                 TextField("可选备注名", text: $nameDraft)
                     .softField()
                     .onSubmit { submit() }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("账号分组").font(.system(size: 10)).foregroundColor(.secondary)
+                Picker("", selection: $siteChoice) {
+                    ForEach(AccountSite.allCases) { s in
+                        Text(s.displayName).tag(s)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            if siteChoice == .google {
+                HStack(spacing: 5) {
+                    Text("细分:").font(.system(size: 10)).foregroundColor(.secondary)
+                    let gemOn = googleAppsChoice.contains("gemini")
+                    let agyOn = googleAppsChoice.contains("antigravity")
+                    Button(gemOn ? "✓ Gemini" : "Gemini") {
+                        if gemOn { googleAppsChoice.remove("gemini") } else { googleAppsChoice.insert("gemini") }
+                    }
+                    .pillButton(primary: gemOn)
+                    Button(agyOn ? "✓ AGY" : "AGY") {
+                        if agyOn { googleAppsChoice.remove("antigravity") } else { googleAppsChoice.insert("antigravity") }
+                    }
+                    .pillButton(primary: agyOn)
+                    Spacer()
+                }
+                HStack(spacing: 5) {
+                    Text("默认页:").font(.system(size: 10)).foregroundColor(.secondary)
+                    Button("Gemini") { homeUrlDraft = "https://gemini.google.com/app" }
+                        .pillButton(primary: homeUrlDraft.contains("gemini.google.com"))
+                    Button("AGY") { homeUrlDraft = "https://antigravity.google.com/" }
+                        .pillButton(primary: homeUrlDraft.contains("antigravity.google"))
+                    Button("Gmail") { homeUrlDraft = "https://mail.google.com/" }
+                        .pillButton(primary: homeUrlDraft.contains("mail.google.com"))
+                }
+            } else if siteChoice == .mail {
+                HStack(spacing: 5) {
+                    Text("快捷:").font(.system(size: 10)).foregroundColor(.secondary)
+                    Button("163") { homeUrlDraft = "https://mail.163.com/" }
+                        .pillButton(primary: homeUrlDraft.contains("163.com"))
+                    Button("Outlook") { homeUrlDraft = "https://outlook.live.com/mail/" }
+                        .pillButton(primary: homeUrlDraft.contains("outlook"))
+                    Button("Gmail") { homeUrlDraft = "https://mail.google.com/" }
+                        .pillButton(primary: homeUrlDraft.contains("mail.google.com"))
+                    Button("QQ") { homeUrlDraft = "https://mail.qq.com/" }
+                        .pillButton(primary: homeUrlDraft.contains("mail.qq.com"))
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("默认网址（可选）").font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("例如 https://mail.163.com/", text: $homeUrlDraft)
+                        .softField()
+                }
             }
 
             if let err = errorMsg {
@@ -1675,21 +2708,271 @@ struct PromoteBlankView: View {
             }
         }
         .padding(16)
-        .frame(width: 360, height: 240)
+        .frame(width: 400, height: siteChoice == .muse ? 290 : 365)
         .onAppear {
             if !account.name.isEmpty && !account.name.hasPrefix("空白页 ") {
                 nameDraft = account.name
+            }
+            if let rawCur = BrowserPool.shared.session(for: account.email)?.currentURL, !rawCur.isEmpty {
+                let cur = rawCur.lowercased()
+                if cur.contains("antigravity.google") {
+                    siteChoice = .google
+                    googleAppsChoice = ["antigravity"]
+                    homeUrlDraft = "https://antigravity.google.com/"
+                } else if cur.contains("gemini.google.com") {
+                    siteChoice = .google
+                    googleAppsChoice = ["gemini"]
+                    homeUrlDraft = "https://gemini.google.com/app"
+                } else if cur.contains("google.com") {
+                    siteChoice = .google
+                    homeUrlDraft = rawCur
+                } else if cur.contains("163.com") {
+                    siteChoice = .mail
+                    homeUrlDraft = "https://mail.163.com/"
+                } else if !cur.contains("muse.ai") {
+                    siteChoice = .mail
+                    homeUrlDraft = rawCur
+                }
             }
         }
     }
 
     private func submit() {
         errorMsg = nil
-        vm.promoteBlank(oldEmail: account.email, newEmail: emailDraft, customName: nameDraft) { ok, err in
+        let apps = siteChoice == .google ? Array(googleAppsChoice).sorted() : []
+        vm.promoteBlank(oldEmail: account.email, newEmail: emailDraft, customName: nameDraft,
+                        site: siteChoice, homeUrl: homeUrlDraft, apps: apps) { ok, err in
             if ok {
                 presentationMode.wrappedValue.dismiss()
             } else {
                 errorMsg = err ?? "转换失败"
+            }
+        }
+    }
+}
+
+struct ManualQuotaSheet: View {
+    @ObservedObject var vm: VM
+    let account: Account
+    let existing: QuotaInfo?
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var planDraft = ""
+    @State private var textDraft = ""
+    @State private var percentDraft = ""
+    @State private var detailDraft = ""
+    @State private var errorMsg: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("记录额度 · \(account.name.isEmpty ? account.email : account.name)")
+                .font(.system(size: 13.5, weight: .semibold))
+                .lineLimit(1)
+            Text("用于保存 Gemini / Antigravity 套餐与剩余额度（会显示在账号卡片和右侧栏中）。")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("套餐 / 名称（如 Google AI Pro / Ultra / AGY）").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("Google AI Pro", text: $planDraft).softField()
+            }
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("显示文本（如 剩80% / 1200积分）").font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("例如 Pro · 剩80%", text: $textDraft).softField()
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("剩余%（可选）").font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("0-100", text: $percentDraft).softField().frame(width: 72)
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("备注（可选，如 5h重置 / 周重置时间）").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("可选备注", text: $detailDraft).softField()
+            }
+            if let err = errorMsg {
+                Text(err).font(.system(size: 10)).foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+            }
+            Spacer(minLength: 2)
+            HStack(spacing: 6) {
+                Spacer()
+                Button("取消") { presentationMode.wrappedValue.dismiss() }.pillButton()
+                Button("保存") { submit() }.pillButton(primary: true)
+                    .disabled(textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && planDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 380, height: 270)
+        .onAppear {
+            if let q = existing {
+                planDraft = q.plan
+                textDraft = q.text
+                if let p = q.percent { percentDraft = String(p) }
+                detailDraft = q.detail
+            } else {
+                let def = account.googleApps.map { $0 == "antigravity" ? "AGY" : "Gemini" }.joined(separator: " / ")
+                planDraft = def.isEmpty ? "Google AI" : def
+            }
+        }
+    }
+
+    private func submit() {
+        errorMsg = nil
+        let pctStr = percentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        var pctVal: Int? = nil
+        if !pctStr.isEmpty {
+            guard let v = Int(pctStr), (0...100).contains(v) else {
+                errorMsg = "百分比请填 0-100 的整数"
+                return
+            }
+            pctVal = v
+        }
+        let finalText = textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (pctVal.map { "剩 \($0)%" } ?? planDraft)
+            : textDraft
+        vm.saveManualQuota(email: account.email, plan: planDraft, text: finalText,
+                           percent: pctVal, detail: detailDraft) { ok, err in
+            if ok { presentationMode.wrappedValue.dismiss() }
+            else { errorMsg = err ?? "保存失败" }
+        }
+    }
+}
+
+struct DuplicateAccountView: View {
+    @ObservedObject var vm: VM
+    let source: Account
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var emailDraft = ""
+    @State private var nameDraft = ""
+    @State private var siteChoice: AccountSite = .google
+    @State private var googleAppsChoice: Set<String> = []
+    @State private var homeUrlDraft = ""
+    @State private var errorMsg: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("复制账号并创建新条目")
+                .font(.system(size: 13.5, weight: .semibold))
+            Text("将复制「\(source.name.isEmpty ? source.email : source.name)」的当前 Cookie 到独立新账号（各自隔离保存，互不影响标签与默认打开页）。")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("新账号标识（不可重复）").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("例如 user@gmail.com_agy", text: $emailDraft)
+                    .softField()
+                    .onSubmit { submit() }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("备注名").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("备注名", text: $nameDraft)
+                    .softField()
+                    .onSubmit { submit() }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("分组").font(.system(size: 10)).foregroundColor(.secondary)
+                Picker("", selection: $siteChoice) {
+                    ForEach(AccountSite.allCases) { s in
+                        Text(s.displayName).tag(s)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            if siteChoice == .google {
+                HStack(spacing: 5) {
+                    Text("细分:").font(.system(size: 10)).foregroundColor(.secondary)
+                    let gemOn = googleAppsChoice.contains("gemini")
+                    let agyOn = googleAppsChoice.contains("antigravity")
+                    Button(gemOn ? "✓ Gemini" : "Gemini") {
+                        if gemOn { googleAppsChoice.remove("gemini") } else { googleAppsChoice.insert("gemini") }
+                    }
+                    .pillButton(primary: gemOn)
+                    Button(agyOn ? "✓ AGY" : "AGY") {
+                        if agyOn { googleAppsChoice.remove("antigravity") } else { googleAppsChoice.insert("antigravity") }
+                    }
+                    .pillButton(primary: agyOn)
+                    Spacer()
+                }
+                HStack(spacing: 5) {
+                    Text("默认页:").font(.system(size: 10)).foregroundColor(.secondary)
+                    Button("Gemini") { homeUrlDraft = "https://gemini.google.com/app" }
+                        .pillButton(primary: homeUrlDraft.contains("gemini.google.com"))
+                    Button("AGY") { homeUrlDraft = "https://antigravity.google.com/" }
+                        .pillButton(primary: homeUrlDraft.contains("antigravity.google"))
+                    Button("Gmail") { homeUrlDraft = "https://mail.google.com/" }
+                        .pillButton(primary: homeUrlDraft.contains("mail.google.com"))
+                }
+            } else if siteChoice == .mail {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("默认网址（可选）").font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("例如 https://mail.163.com/", text: $homeUrlDraft).softField()
+                }
+            }
+
+            if let err = errorMsg {
+                Text(err)
+                    .font(.system(size: 10))
+                    .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+            }
+
+            Spacer(minLength: 2)
+            HStack(spacing: 6) {
+                Spacer()
+                Button("取消") { presentationMode.wrappedValue.dismiss() }.pillButton()
+                Button("创建副本") { submit() }
+                    .pillButton(primary: true)
+                    .disabled(emailDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.busy)
+            }
+        }
+        .padding(16)
+        .frame(width: 400, height: siteChoice == .muse ? 285 : 350)
+        .onAppear {
+            siteChoice = source.siteEnum
+            let baseName = source.name.isEmpty ? source.email : source.name
+            var suffix = "_copy"
+            if source.siteEnum == .google {
+                if source.googleApps == ["gemini"] {
+                    googleAppsChoice = ["antigravity"]
+                    homeUrlDraft = "https://antigravity.google.com/"
+                    suffix = "_agy"
+                    nameDraft = "\(baseName) (AGY)"
+                } else if source.googleApps == ["antigravity"] {
+                    googleAppsChoice = ["gemini"]
+                    homeUrlDraft = "https://gemini.google.com/app"
+                    suffix = "_gemini"
+                    nameDraft = "\(baseName) (Gemini)"
+                } else {
+                    googleAppsChoice = Set(source.googleApps)
+                    homeUrlDraft = source.homeUrl
+                    nameDraft = "\(baseName) 副本"
+                }
+            } else {
+                homeUrlDraft = source.homeUrl
+                nameDraft = "\(baseName) 副本"
+            }
+            let existing = Set(vm.accounts.map { $0.email.lowercased() })
+            var cand = source.email + suffix
+            var n = 2
+            while existing.contains(cand.lowercased()) {
+                cand = "\(source.email)\(suffix)\(n)"
+                n += 1
+            }
+            emailDraft = cand
+        }
+    }
+
+    private func submit() {
+        errorMsg = nil
+        let apps = siteChoice == .google ? Array(googleAppsChoice).sorted() : []
+        vm.duplicateAccount(sourceEmail: source.email, newEmail: emailDraft, name: nameDraft,
+                            site: siteChoice, apps: apps, homeUrl: homeUrlDraft) { ok, err in
+            if ok {
+                presentationMode.wrappedValue.dismiss()
+            } else {
+                errorMsg = err ?? "复制失败"
             }
         }
     }
@@ -1758,7 +3041,7 @@ struct ChangeEmailView: View {
 struct SessionToolbarView: View {
     @ObservedObject var session: BrowserSession
     let title: String
-    let onExport: () -> Void
+    let onCookieManager: () -> Void
     let onPromote: () -> Void
     let onRelease: () -> Void
     let onStatus: (String) -> Void
@@ -1819,14 +3102,30 @@ struct SessionToolbarView: View {
                 .help("复制当前链接")
             }
 
+            Menu {
+                Button("Muse (muse.ai)") { jumpTo("https://muse.ai/", label: "Muse") }
+                Button("Gemini (gemini.google.com)") { jumpTo("https://gemini.google.com/app", label: "Gemini") }
+                Button("Antigravity (antigravity.google.com)") { jumpTo("https://antigravity.google.com/", label: "Antigravity") }
+                Divider()
+                Button("163 邮箱 (mail.163.com)") { jumpTo("https://mail.163.com/", label: "163 邮箱") }
+                Button("Gmail (mail.google.com)") { jumpTo("https://mail.google.com/", label: "Gmail") }
+                Button("Outlook (outlook.live.com)") { jumpTo("https://outlook.live.com/mail/", label: "Outlook") }
+            } label: {
+                Image(systemName: "globe").softIconButton()
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("快速跳转站点（Muse / Gemini / Antigravity / 邮箱）")
+
             if session.isBlank {
                 Button("转正式账号") { onPromote() }
                     .pillButton(primary: true)
                     .fixedSize()
             }
-            Button("导出 Cookie") { onExport() }
+            Button("Cookie") { onCookieManager() }
                 .pillButton()
                 .fixedSize()
+                .help("查看、搜索、导入、导出、编辑或清空当前隔离页的 Cookie")
             Button {
                 session.reload()
             } label: {
@@ -1860,6 +3159,14 @@ struct SessionToolbarView: View {
         }
     }
 
+    private func jumpTo(_ urlString: String, label: String) {
+        if session.navigate(urlString) {
+            addressDraft = session.currentURL
+            isEditingURL = false
+            onStatus("正在打开 \(label)")
+        }
+    }
+
     private func submitURL() {
         let trimmed = addressDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1870,6 +3177,810 @@ struct SessionToolbarView: View {
         } else {
             onStatus("无效地址：\(trimmed)")
         }
+    }
+}
+
+// MARK: - 隔离页 Cookie 管理面板（查看 / 筛选 / 导入 / 导出 / 增删改 / 清空）
+private enum CookieFilterMode: String, CaseIterable {
+    case all = "全部"
+    case config = "配置域名"
+    case domain = "按域名"
+}
+
+struct CookieManagerView: View {
+    @ObservedObject var vm: VM
+    @ObservedObject var session: BrowserSession
+    let title: String
+    @Environment(\.presentationMode) private var presentationMode
+
+    @State private var cookies: [IsolatedCookie] = []
+    @State private var loading = false
+    @State private var filterMode: CookieFilterMode = .all
+    @State private var selectedDomain: String = ""
+    @State private var searchText: String = ""
+    @State private var domainsDraft: String = ""
+    @State private var localStatus: String = ""
+
+    @State private var showPasteSheet = false
+    @State private var editorTarget: CookieEditorPayload?
+    @State private var confirmClear: CookieClearTarget?
+
+    private struct CookieEditorPayload: Identifiable {
+        let id = UUID()
+        let original: IsolatedCookie?
+        let defaultDomain: String
+    }
+
+    private enum CookieClearTarget: Identifiable {
+        case singleDomain(String, Int)
+        case filtered(Int)
+        case all(Int)
+
+        var id: String {
+            switch self {
+            case .singleDomain(let d, _): return "dom:\(d)"
+            case .filtered: return "filtered"
+            case .all: return "all"
+            }
+        }
+    }
+
+    private var currentHost: String? {
+        guard let url = URL(string: session.currentURL),
+              let h = url.host?.lowercased(), !h.isEmpty else { return nil }
+        return h
+    }
+
+    private var allDomains: [String] {
+        Array(Set(cookies.map { $0.normalizedDomain })).sorted()
+    }
+
+    private var activeConfigPatterns: [String] {
+        let draft = domainsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = IsolatedCookie.normalizeDomainPatterns(draft.isEmpty ? vm.cookieDomains.joined(separator: ",") : draft)
+        return parsed.isEmpty ? vm.cookieDomains : parsed
+    }
+
+    private var filteredCookies: [IsolatedCookie] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cookies.filter { c in
+            switch filterMode {
+            case .all:
+                break
+            case .config:
+                if !IsolatedCookie.matchesDomain(c.domain, patterns: activeConfigPatterns) { return false }
+            case .domain:
+                if !selectedDomain.isEmpty && !IsolatedCookie.matchesDomain(c.domain, patterns: [selectedDomain]) {
+                    return false
+                }
+            }
+            if !q.isEmpty {
+                return c.name.lowercased().contains(q)
+                    || c.domain.lowercased().contains(q)
+                    || c.value.lowercased().contains(q)
+            }
+            return true
+        }
+        .sorted {
+            if $0.normalizedDomain != $1.normalizedDomain {
+                return $0.normalizedDomain < $1.normalizedDomain
+            }
+            return $0.name.lowercased() < $1.name.lowercased()
+        }
+    }
+
+    private var groupedCookies: [(domain: String, items: [IsolatedCookie])] {
+        let dict = Dictionary(grouping: filteredCookies, by: { $0.normalizedDomain })
+        return dict.keys.sorted().map { ($0, dict[$0] ?? []) }
+    }
+
+    private var isFiltered: Bool {
+        filterMode != .all || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            headerBar
+            filterBar
+            if filterMode == .config {
+                domainConfigBar
+            }
+            cookieListView
+            footerBar
+            if !localStatus.isEmpty {
+                Text(localStatus)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(14)
+        .frame(width: 720, height: 560)
+        .onAppear {
+            domainsDraft = vm.cookieDomains.joined(separator: ", ")
+            reloadCookies()
+        }
+        .sheet(isPresented: $showPasteSheet) {
+            PasteCookieSheet(defaultDomain: currentHost ?? "muse.ai") { parsed in
+                injectCookies(parsed, sourceLabel: "粘贴 JSON")
+            }
+        }
+        .sheet(item: $editorTarget) { payload in
+            CookieEditorSheet(original: payload.original, defaultDomain: payload.defaultDomain) { updated in
+                saveEditedCookie(original: payload.original, updated: updated)
+            }
+        }
+        .alert(item: $confirmClear) { target in
+            switch target {
+            case .singleDomain(let d, let cnt):
+                return Alert(
+                    title: Text("清空域名 Cookie"),
+                    message: Text("确定删除「\(d)」下的 \(cnt) 条 Cookie 吗？"),
+                    primaryButton: .destructive(Text("清空")) {
+                        clearByDomain(d)
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .filtered(let cnt):
+                return Alert(
+                    title: Text("清空当前筛选 Cookie"),
+                    message: Text("确定删除当前筛选出的 \(cnt) 条 Cookie 吗？"),
+                    primaryButton: .destructive(Text("清空")) {
+                        clearFiltered()
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .all(let cnt):
+                return Alert(
+                    title: Text("清空全部 Cookie"),
+                    message: Text("确定清空当前隔离页的全部 \(cnt) 条 Cookie 吗？清空后相关网站将退出登录。"),
+                    primaryButton: .destructive(Text("全部清空")) {
+                        clearAll()
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Text("Cookie 管理 · \(title)")
+                .font(.system(size: 13.5, weight: .semibold))
+                .lineLimit(1)
+            Text("共 \(cookies.count) 条 · 筛选 \(filteredCookies.count) 条 · \(allDomains.count) 个域名")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(Color.blue.opacity(0.07), in: Capsule())
+            if session.isBlank {
+                Text("临时隔离（不自动落盘）")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(Color(red: 0.72, green: 0.44, blue: 0.08))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.10), in: Capsule())
+            }
+            Spacer()
+            Button("刷新") { reloadCookies() }
+                .pillButton()
+                .disabled(loading)
+            Button("关闭") { presentationMode.wrappedValue.dismiss() }
+                .pillButton()
+        }
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 7) {
+            HStack(spacing: 4) {
+                ForEach(CookieFilterMode.allCases, id: \.self) { mode in
+                    Button(mode.rawValue) {
+                        filterMode = mode
+                        if mode == .domain && selectedDomain.isEmpty {
+                            selectedDomain = currentHost ?? allDomains.first ?? ""
+                        }
+                    }
+                    .pillButton(primary: filterMode == mode)
+                }
+            }
+
+            if filterMode == .domain {
+                Picker("", selection: $selectedDomain) {
+                    Text("全部域名").tag("")
+                    ForEach(allDomains, id: \.self) { d in
+                        Text(d).tag(d)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 190)
+            }
+
+            if let host = currentHost {
+                Button("当前域") {
+                    filterMode = .domain
+                    selectedDomain = host
+                }
+                .pillButton()
+                .help("筛选当前页面域名: \(host)")
+            }
+
+            HStack(spacing: 4) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                TextField("搜索域名 / 名称 / 值", text: $searchText)
+                    .softField()
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var domainConfigBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("配置域名（逗号分隔，* 为全部）")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button("Muse") {
+                    domainsDraft = EgoSyncTarget.muse.defaultDomainsText
+                    saveConfigDomains()
+                }
+                .font(.system(size: 9.5)).buttonStyle(.plain)
+                .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98))
+                Button("Gemini") {
+                    domainsDraft = EgoSyncTarget.gemini.defaultDomainsText
+                    saveConfigDomains()
+                }
+                .font(.system(size: 9.5)).buttonStyle(.plain)
+                .foregroundColor(AccountSite.google.badgeColor)
+                Button("AGY") {
+                    domainsDraft = EgoSyncTarget.antigravity.defaultDomainsText
+                    saveConfigDomains()
+                }
+                .font(.system(size: 9.5)).buttonStyle(.plain)
+                .foregroundColor(Color(red: 0.06, green: 0.56, blue: 0.50))
+                Button("Mail") {
+                    domainsDraft = "163.com, 126.com, qq.com, live.com, outlook.com, icloud.com, google.com"
+                    saveConfigDomains()
+                }
+                .font(.system(size: 9.5)).buttonStyle(.plain)
+                .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98))
+                Button("全部") {
+                    domainsDraft = "*"
+                    saveConfigDomains()
+                }
+                .font(.system(size: 9.5)).buttonStyle(.plain)
+                .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98))
+            }
+            HStack(spacing: 5) {
+                TextField("如 google.com, outlook.com 或 *", text: $domainsDraft)
+                    .softField()
+                    .onSubmit { saveConfigDomains() }
+                Button("保存为全局配置") { saveConfigDomains() }
+                    .pillButton()
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.06)))
+    }
+
+    private var cookieListView: some View {
+        Group {
+            if loading && cookies.isEmpty {
+                ProgressView("正在读取当前隔离页 Cookie...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if groupedCookies.isEmpty {
+                VStack(spacing: 6) {
+                    Text(cookies.isEmpty ? "当前隔离页暂无 Cookie" : "没有符合筛选条件的 Cookie")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    if isFiltered && !cookies.isEmpty {
+                        Button("重置筛选") {
+                            filterMode = .all
+                            searchText = ""
+                            selectedDomain = ""
+                        }
+                        .pillButton()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(groupedCookies, id: \.domain) { group in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(group.domain)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("\(group.items.count) 条")
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Button("导出此域") {
+                                        exportCookieList(group.items, suggestedName: "\(group.domain).txt")
+                                    }
+                                    .font(.system(size: 9.5)).buttonStyle(.plain)
+                                    .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                                    Button("清空此域") {
+                                        confirmClear = .singleDomain(group.domain, group.items.count)
+                                    }
+                                    .font(.system(size: 9.5)).buttonStyle(.plain)
+                                    .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.blue.opacity(0.06)))
+
+                                ForEach(group.items) { c in
+                                    cookieRow(c)
+                                }
+                            }
+                        }
+                    }
+                    .padding(4)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.gray.opacity(0.03)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.gray.opacity(0.14), lineWidth: 0.8))
+    }
+
+    private func cookieRow(_ c: IsolatedCookie) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(c.name)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                    Text(c.path)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                    if c.httpOnly {
+                        cookieBadge("HttpOnly", color: .purple)
+                    }
+                    if c.secure {
+                        cookieBadge("Secure", color: .green)
+                    }
+                    if let ss = c.sameSite, !ss.isEmpty {
+                        cookieBadge(ss, color: .blue)
+                    }
+                    Text(expiryLabel(c.expires))
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary)
+                }
+                Text(c.value)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                Button("复制") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(c.value, forType: .string)
+                    localStatus = "已复制 \(c.name) 的值"
+                }
+                .pillButton()
+                Button("编辑") {
+                    editorTarget = CookieEditorPayload(original: c, defaultDomain: c.domain)
+                }
+                .pillButton()
+                Button("删除") {
+                    deleteSingle(c)
+                }
+                .destructiveButton()
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.85)))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.gray.opacity(0.10), lineWidth: 0.6))
+    }
+
+    private func cookieBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8.5, weight: .medium))
+            .foregroundColor(color.opacity(0.9))
+            .padding(.horizontal, 4.5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 3))
+    }
+
+    private var footerBar: some View {
+        HStack(spacing: 6) {
+            Button("导入文件") { importFromFile() }
+                .pillButton()
+            Button("粘贴 JSON") { showPasteSheet = true }
+                .pillButton()
+            Button("新增") {
+                let d = !selectedDomain.isEmpty ? selectedDomain : (currentHost ?? "muse.ai")
+                editorTarget = CookieEditorPayload(original: nil, defaultDomain: d)
+            }
+            .pillButton()
+
+            Spacer()
+
+            if isFiltered {
+                Button("清空筛选 (\(filteredCookies.count))") {
+                    confirmClear = .filtered(filteredCookies.count)
+                }
+                .destructiveButton()
+                .disabled(filteredCookies.isEmpty)
+            }
+            Button("清空全部") {
+                confirmClear = .all(cookies.count)
+            }
+            .destructiveButton()
+            .disabled(cookies.isEmpty)
+
+            if isFiltered {
+                Button("导出筛选 (\(filteredCookies.count))") {
+                    let suffix = filterMode == .domain && !selectedDomain.isEmpty ? selectedDomain : "filtered"
+                    exportCookieList(filteredCookies, suggestedName: "\(safeFilename(title))_\(suffix).txt")
+                }
+                .pillButton()
+                .disabled(filteredCookies.isEmpty)
+            }
+            Button("导出全部 (\(cookies.count))") {
+                exportCookieList(cookies, suggestedName: "\(safeFilename(title)).txt")
+            }
+            .pillButton(primary: true)
+            .disabled(cookies.isEmpty)
+        }
+    }
+
+    private func expiryLabel(_ exp: Double) -> String {
+        guard exp > 0 else { return "会话" }
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df.string(from: Date(timeIntervalSince1970: exp))
+    }
+
+    private func safeFilename(_ raw: String) -> String {
+        let s = raw.map { ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") ? $0 : "_" }
+            .reduce("") { $0 + String($1) }
+        return s.isEmpty ? "cookies" : s
+    }
+
+    private func reloadCookies() {
+        loading = true
+        session.exportCookies { list in
+            self.cookies = list
+            self.loading = false
+            self.vm.cookieRevision += 1
+        }
+    }
+
+    private func saveConfigDomains() {
+        let raw = domainsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            localStatus = "请至少填写一个域名，或填 * 表示全部域名"
+            return
+        }
+        vm.saveCookieDomains(raw) { ok, ds, err in
+            if ok, let ds = ds {
+                domainsDraft = ds.joined(separator: ", ")
+                localStatus = "已保存全局配置域名：\(domainsDraft)"
+            } else {
+                localStatus = err ?? "保存失败"
+            }
+        }
+    }
+
+    private func injectCookies(_ list: [IsolatedCookie], sourceLabel: String) {
+        guard !list.isEmpty else {
+            localStatus = "\(sourceLabel)：未找到有效 Cookie"
+            return
+        }
+        session.injectCookies(list) { ok, fail in
+            let msg = fail > 0
+                ? "已从\(sourceLabel)注入 \(ok) 条 Cookie（失败 \(fail) 条），刷新页面即可生效"
+                : "已从\(sourceLabel)注入 \(ok) 条 Cookie，刷新页面即可生效"
+            self.localStatus = msg
+            self.vm.status = msg
+            self.reloadCookies()
+        }
+    }
+
+    private func importFromFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要注入当前隔离页的 Cookie 文件"
+        panel.prompt = "导入并注入"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.plainText, .json]
+        panel.begin { resp in
+            guard resp == .OK, let url = panel.url else { return }
+            guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
+                self.localStatus = "读取文件失败：\(url.lastPathComponent)"
+                return
+            }
+            guard let parsed = IsolatedCookie.parseJSON(raw, defaultDomain: currentHost ?? "muse.ai") else {
+                self.localStatus = "解析失败：文件中未找到合法 JSON Cookie 数组"
+                return
+            }
+            self.injectCookies(parsed, sourceLabel: url.lastPathComponent)
+        }
+    }
+
+    private func saveEditedCookie(original: IsolatedCookie?, updated: IsolatedCookie) {
+        let doInject = {
+            self.session.injectCookies([updated]) { ok, fail in
+                if ok > 0 {
+                    self.localStatus = "已保存 Cookie：\(updated.name)"
+                } else {
+                    self.localStatus = "保存失败（请检查域名或属性格式，fail=\(fail)）"
+                }
+                self.reloadCookies()
+            }
+        }
+        if let orig = original, orig.id != updated.id {
+            session.deleteCookie(orig) { doInject() }
+        } else {
+            doInject()
+        }
+    }
+
+    private func deleteSingle(_ c: IsolatedCookie) {
+        session.deleteCookie(c) {
+            self.localStatus = "已删除 Cookie：\(c.name)"
+            self.reloadCookies()
+        }
+    }
+
+    private func clearByDomain(_ domain: String) {
+        session.deleteCookies(matching: { IsolatedCookie.matchesDomain($0.domain, patterns: [domain]) }) { cnt in
+            let msg = "已清空 \(domain) 下的 \(cnt) 条 Cookie"
+            self.localStatus = msg
+            self.vm.status = msg
+            self.reloadCookies()
+        }
+    }
+
+    private func clearFiltered() {
+        let keys = Set(filteredCookies.map { $0.id })
+        session.deleteCookies(matching: { keys.contains($0.id) }) { cnt in
+            let msg = "已清空筛选出的 \(cnt) 条 Cookie"
+            self.localStatus = msg
+            self.vm.status = msg
+            self.reloadCookies()
+        }
+    }
+
+    private func clearAll() {
+        session.deleteCookies(matching: { _ in true }) { cnt in
+            let msg = "已清空当前隔离页的全部 \(cnt) 条 Cookie"
+            self.localStatus = msg
+            self.vm.status = msg
+            self.reloadCookies()
+        }
+    }
+
+    private func exportCookieList(_ list: [IsolatedCookie], suggestedName: String) {
+        let panel = NSSavePanel()
+        panel.title = "导出 Cookie 文件"
+        panel.prompt = "导出"
+        panel.nameFieldStringValue = suggestedName
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+        panel.begin { resp in
+            guard resp == .OK, let url = panel.url else { return }
+            do {
+                try IsolatedCookie.serialize(list).write(to: url, atomically: true, encoding: .utf8)
+                let msg = "已导出 \(list.count) 条 Cookie 到 \(url.lastPathComponent)"
+                self.localStatus = msg
+                self.vm.status = msg
+            } catch {
+                self.localStatus = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+private struct PasteCookieSheet: View {
+    let defaultDomain: String
+    let onImport: ([IsolatedCookie]) -> Void
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var rawText = ""
+    @State private var errorMsg: String?
+
+    private var previewCount: Int? {
+        guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return IsolatedCookie.parseJSON(rawText, defaultDomain: defaultDomain)?.count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("粘贴 Cookie JSON 注入当前隔离页")
+                .font(.system(size: 13, weight: .semibold))
+            Text("支持标准 CDP / 本软件导出格式以及 Chrome 插件导出格式（含 expirationDate）。")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+
+            TextEditor(text: $rawText)
+                .font(.system(size: 10.5, design: .monospaced))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(4)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.gray.opacity(0.22), lineWidth: 0.8))
+
+            HStack(spacing: 8) {
+                if let err = errorMsg {
+                    Text(err)
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+                } else if let cnt = previewCount {
+                    Text("检测到 \(cnt) 条有效 Cookie")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                } else if !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("未检测到合法 JSON 数组")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+                }
+                Spacer()
+                Button("取消") { presentationMode.wrappedValue.dismiss() }
+                    .pillButton()
+                Button("注入当前隔离页") {
+                    guard let parsed = IsolatedCookie.parseJSON(rawText, defaultDomain: defaultDomain) else {
+                        errorMsg = "JSON 解析失败，请检查格式"
+                        return
+                    }
+                    guard !parsed.isEmpty else {
+                        errorMsg = "没有可用的未过期 Cookie"
+                        return
+                    }
+                    onImport(parsed)
+                    presentationMode.wrappedValue.dismiss()
+                }
+                .pillButton(primary: true)
+                .disabled((previewCount ?? 0) == 0)
+            }
+        }
+        .padding(14)
+        .frame(width: 520, height: 380)
+    }
+}
+
+private struct CookieEditorSheet: View {
+    let original: IsolatedCookie?
+    let defaultDomain: String
+    let onSave: (IsolatedCookie) -> Void
+    @Environment(\.presentationMode) private var presentationMode
+
+    @State private var name = ""
+    @State private var value = ""
+    @State private var domain = ""
+    @State private var path = "/"
+    @State private var isSession = false
+    @State private var expiresDays = "30"
+    @State private var httpOnly = false
+    @State private var secure = true
+    @State private var sameSite = "Lax"
+    @State private var errorMsg: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(original == nil ? "新增 Cookie" : "编辑 Cookie")
+                .font(.system(size: 13, weight: .semibold))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("名称 (name)").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("例如 SID", text: $name).softField()
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("值 (value)").font(.system(size: 10)).foregroundColor(.secondary)
+                TextField("Cookie 值", text: $value).softField()
+            }
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("域名 (domain)").font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("例如 .google.com", text: $domain).softField()
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("路径 (path)").font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("/", text: $path).softField().frame(width: 110)
+                }
+            }
+            HStack(spacing: 12) {
+                Toggle("HttpOnly", isOn: $httpOnly).font(.system(size: 11))
+                Toggle("Secure", isOn: $secure).font(.system(size: 11))
+                Picker("SameSite", selection: $sameSite) {
+                    Text("默认").tag("")
+                    Text("Lax").tag("Lax")
+                    Text("Strict").tag("Strict")
+                    Text("None").tag("None")
+                }
+                .font(.system(size: 11))
+                .frame(width: 140)
+            }
+            HStack(spacing: 8) {
+                Toggle("会话 Cookie（无过期时间）", isOn: $isSession).font(.system(size: 11))
+                if !isSession {
+                    Text("有效天数").font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("30", text: $expiresDays).softField().frame(width: 60)
+                }
+            }
+
+            if let err = errorMsg {
+                Text(err)
+                    .font(.system(size: 10))
+                    .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+            }
+
+            Spacer(minLength: 2)
+            HStack(spacing: 6) {
+                Spacer()
+                Button("取消") { presentationMode.wrappedValue.dismiss() }.pillButton()
+                Button("保存并注入") { submit() }.pillButton(primary: true)
+            }
+        }
+        .padding(14)
+        .frame(width: 440, height: 340)
+        .onAppear {
+            if let orig = original {
+                name = orig.name
+                value = orig.value
+                domain = orig.domain
+                path = orig.path
+                httpOnly = orig.httpOnly
+                secure = orig.secure
+                sameSite = orig.sameSite ?? ""
+                if orig.expires > 0 {
+                    isSession = false
+                    let days = max(1, Int(ceil((orig.expires - Date().timeIntervalSince1970) / 86400.0)))
+                    expiresDays = String(days)
+                } else {
+                    isSession = true
+                }
+            } else {
+                domain = defaultDomain
+            }
+        }
+    }
+
+    private func submit() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorMsg = "Cookie 名称不能为空"
+            return
+        }
+        guard !trimmedDomain.isEmpty else {
+            errorMsg = "域名不能为空"
+            return
+        }
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exp: Double
+        if isSession {
+            exp = -1
+        } else {
+            let days = Double(expiresDays.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 30
+            exp = Date().timeIntervalSince1970 + max(0.01, days) * 86400.0
+        }
+        let cookie = IsolatedCookie(
+            name: trimmedName,
+            value: value,
+            domain: trimmedDomain,
+            path: trimmedPath.isEmpty ? "/" : trimmedPath,
+            expires: exp,
+            secure: secure,
+            httpOnly: httpOnly,
+            sameSite: sameSite.isEmpty ? nil : sameSite
+        )
+        onSave(cookie)
+        presentationMode.wrappedValue.dismiss()
     }
 }
 
