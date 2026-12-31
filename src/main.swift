@@ -107,7 +107,7 @@ private struct SourceFilterOption: Identifiable, Equatable {
 
 private var appVersionLabel: String {
     (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.13"
+        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.14"
 }
 
 enum GoogleSubFilter: String, CaseIterable, Identifiable {
@@ -1622,10 +1622,23 @@ struct ContentView: View {
     @State private var manualQuotaTarget: Account?
     @State private var showCookieManager = false
     @StateObject private var updater = MacUpdater.shared
+    private static let uiGroupKey = "ui.groupFilter"
+    private static let uiGoogleSubKey = "ui.googleSubFilter"
+    private static let uiSourceKey = "ui.sourceFilter"
+
     @State private var searchText = ""
-    @State private var groupFilter: AccountGroupFilter = .all
-    @State private var googleSubFilter: GoogleSubFilter = .all
-    @State private var sourceFilter: String? = nil
+    @State private var groupFilter: AccountGroupFilter = {
+        let raw = UserDefaults.standard.string(forKey: "ui.groupFilter") ?? ""
+        return AccountGroupFilter(rawValue: raw) ?? .all
+    }()
+    @State private var googleSubFilter: GoogleSubFilter = {
+        let raw = UserDefaults.standard.string(forKey: "ui.googleSubFilter") ?? ""
+        return GoogleSubFilter(rawValue: raw) ?? .all
+    }()
+    @State private var sourceFilter: String? = {
+        let raw = (UserDefaults.standard.string(forKey: "ui.sourceFilter") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }()
 
     private var sourceFilterOptions: [SourceFilterOption] {
         var counts: [String: Int] = [:]
@@ -1785,8 +1798,21 @@ struct ContentView: View {
                 if createdByDraft != acc.createdBy { createdByDraft = acc.createdBy }
                 if homeUrlDraft != acc.homeUrl { homeUrlDraft = acc.homeUrl }
             }
-            if let cur = sourceFilter, !sourceFilterOptions.contains(where: { $0.key == cur }) {
+            if !vm.accounts.isEmpty, let cur = sourceFilter, !sourceFilterOptions.contains(where: { $0.key == cur }) {
                 sourceFilter = nil
+            }
+        }
+        .onChange(of: groupFilter) { next in
+            UserDefaults.standard.set(next.rawValue, forKey: Self.uiGroupKey)
+        }
+        .onChange(of: googleSubFilter) { next in
+            UserDefaults.standard.set(next.rawValue, forKey: Self.uiGoogleSubKey)
+        }
+        .onChange(of: sourceFilter) { next in
+            if let next = next, !next.isEmpty {
+                UserDefaults.standard.set(next, forKey: Self.uiSourceKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.uiSourceKey)
             }
         }
         .fileImporter(
