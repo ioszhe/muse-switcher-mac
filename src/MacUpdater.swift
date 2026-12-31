@@ -385,11 +385,12 @@ final class MacUpdater: ObservableObject {
                 let errPipe = Pipe()
                 extractProc.standardError = errPipe
                 try extractProc.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 extractProc.waitUntilExit()
                 try? fm.removeItem(at: zipFile)
 
                 guard extractProc.terminationStatus == 0 else {
-                    let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    let msg = String(data: errData, encoding: .utf8) ?? ""
                     throw NSError(domain: "MacUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "解压失败：\(msg)"])
                 }
 
@@ -418,10 +419,22 @@ final class MacUpdater: ObservableObject {
                 SELF=\(shQuote(scriptURL.path))
 
                 i=0
-                while kill -0 "$PID" 2>/dev/null && [ $i -lt 50 ]; do
+                while kill -0 "$PID" 2>/dev/null && [ $i -lt 30 ]; do
                   sleep 0.2
                   i=$((i + 1))
                 done
+                if kill -0 "$PID" 2>/dev/null; then
+                  kill -TERM "$PID" 2>/dev/null || true
+                  j=0
+                  while kill -0 "$PID" 2>/dev/null && [ $j -lt 15 ]; do
+                    sleep 0.2
+                    j=$((j + 1))
+                  done
+                fi
+                if kill -0 "$PID" 2>/dev/null; then
+                  kill -KILL "$PID" 2>/dev/null || true
+                  sleep 0.3
+                fi
 
                 rm -rf "$STAGE" "$BACKUP"
                 if ! /usr/bin/ditto "$SRC" "$STAGE"; then
@@ -455,7 +468,18 @@ final class MacUpdater: ObservableObject {
                 try runner.run()
 
                 DispatchQueue.main.async {
-                    NSApp.terminate(nil)
+                    self.showSheet = false
+                    for win in NSApp.windows {
+                        for sheet in win.sheets {
+                            win.endSheet(sheet)
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        NSApp.terminate(nil)
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) {
+                        Darwin.exit(0)
+                    }
                 }
             } catch {
                 try? fm.removeItem(at: workDir)
