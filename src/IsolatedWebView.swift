@@ -430,11 +430,16 @@ final class WebDownloadManager: NSObject, WKDownloadDelegate, WKScriptMessageHan
 
     static let injectedScript: String = #"""
 (function() {
+  var __museLocHref = '';
+  var __museLocHost = '';
+  try {
+    __museLocHref = String((window.location && window.location.href) || '');
+    __museLocHost = String((window.location && window.location.hostname) || '');
+  } catch (e) {}
+  if (/^(blob:|data:|about:)/i.test(__museLocHref)) return;
+  if (/(^|\.)(accounts|myaccount|gds|consent)\.google\.com$/i.test(__museLocHost)) return;
   if (window.__museDownloadHookInstalled) return;
   window.__museDownloadHookInstalled = true;
-  var __museLocHref = '';
-  try { __museLocHref = String((window.location && window.location.href) || ''); } catch (e) {}
-  if (/^(blob:|data:|about:)/i.test(__museLocHref)) return;
 
   var activeBlobURLs = new Set();
   var origCreateObjectURL = URL.createObjectURL ? URL.createObjectURL.bind(URL) : null;
@@ -955,6 +960,8 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         wv.downloadManager = ownerSession.downloadManager
         if let ua = ownerSession.webView.customUserAgent, !ua.isEmpty {
             wv.customUserAgent = ua
+        } else {
+            wv.customUserAgent = BrowserSession.safariDesktopUA
         }
         self.webView = wv
         super.init()

@@ -22,6 +22,7 @@ swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" \
   "$SRC_DIR/main.swift" \
   "$SRC_DIR/IsolatedWebView.swift" \
   "$SRC_DIR/WebDavSync.swift" \
+  "$SRC_DIR/MacUpdater.swift" \
   -lz \
   -o "$APP_PATH/Contents/MacOS/launcher"
 

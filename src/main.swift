@@ -96,6 +96,20 @@ enum EgoSyncTarget: String, CaseIterable, Identifiable {
     }
 }
 
+private let sourceNoneKey = "__NONE__"
+
+private struct SourceFilterOption: Identifiable, Equatable {
+    let key: String
+    let label: String
+    let count: Int
+    var id: String { key }
+}
+
+private var appVersionLabel: String {
+    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.13"
+}
+
 enum GoogleSubFilter: String, CaseIterable, Identifiable {
     case all = "全部"
     case gemini = "Gemini"
@@ -178,8 +192,55 @@ struct QuotaInfo: Codable, Equatable {
         return nil
     }
 
+    private static let monthMap: [String: Int] = [
+        "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+        "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+        "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+        "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+    ]
+
+    var weeklyResetLabel: String? {
+        let raw = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let lines = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+        let weeklyLines = lines.filter {
+            let l = $0.lowercased()
+            return l.contains("weekly") || $0.contains("每周")
+        }
+        let target: String
+        if !weeklyLines.isEmpty {
+            target = weeklyLines.joined(separator: " ")
+        } else if raw.contains("当前用量") || raw.contains("当前已用") {
+            return nil
+        } else {
+            target = raw
+        }
+        let enPattern = #"resets?(?:\s+on)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})\b"#
+        if let regex = try? NSRegularExpression(pattern: enPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: target, range: NSRange(target.startIndex..., in: target)),
+           let mr = Range(match.range(at: 1), in: target),
+           let dr = Range(match.range(at: 2), in: target),
+           let m = Self.monthMap[target[mr].lowercased()],
+           let d = Int(target[dr]), (1...31).contains(d) {
+            return "\(m)月\(d)日"
+        }
+        let zhPattern = #"(\d{1,2})月(\d{1,2})日"#
+        if let regex = try? NSRegularExpression(pattern: zhPattern),
+           let match = regex.firstMatch(in: target, range: NSRange(target.startIndex..., in: target)),
+           let mr = Range(match.range(at: 1), in: target),
+           let dr = Range(match.range(at: 2), in: target),
+           let m = Int(target[mr]), (1...12).contains(m),
+           let d = Int(target[dr]), (1...31).contains(d) {
+            return "\(m)月\(d)日"
+        }
+        return nil
+    }
+
     var listDisplayText: String {
-        let base = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var base = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.isEmpty, let reset = weeklyResetLabel, !base.contains(reset) {
+            base = "\(base)(\(reset))"
+        }
         if let rem = remainingTokensLabel {
             return base.isEmpty ? rem : "\(base) · \(rem)"
         }
@@ -571,13 +632,55 @@ class VM: ObservableObject {
         }
     }
 
+    func releaseSession(email: String) {
+        let acc = accounts.first(where: { $0.email == email })
+        let shouldSyncQuota = (acc?.supportsQuota == true) && !email.hasPrefix("__blank_")
+        if activeSessionKey == email { activeSessionKey = nil }
+        if let s = BrowserPool.shared.session(for: email), !s.isBlank {
+            s.autoPersist { [weak self] in
+                BrowserPool.shared.release(email, persist: false)
+                if shouldSyncQuota {
+                    self?.syncQuotaSilently(email: email)
+                }
+            }
+        } else {
+            BrowserPool.shared.release(email)
+            if shouldSyncQuota {
+                syncQuotaSilently(email: email)
+            }
+        }
+    }
+
     func closeAll() {
         guard !busy else { return }
         busy = true; status = "释放全部实例..."
-        BrowserPool.shared.releaseAll()
-        activeSessionKey = nil
-        Backend.shared.call("close_all") { [weak self] res in
-            self?.handle(res, okMsg: { _ in "已释放全部实例" })
+        let quotaEmails = BrowserPool.shared.sessions.keys.filter { email in
+            !email.hasPrefix("__blank_") && accounts.first(where: { $0.email == email })?.supportsQuota == true
+        }
+        let sessionsToPersist = Array(BrowserPool.shared.sessions.values.filter { !$0.isBlank })
+        let finishClose: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            BrowserPool.shared.releaseAll()
+            self.activeSessionKey = nil
+            Backend.shared.call("close_all") { [weak self] res in
+                guard let self = self else { return }
+                self.handle(res, okMsg: { _ in "已释放全部实例" })
+                for em in quotaEmails {
+                    self.syncQuotaSilently(email: em)
+                }
+            }
+        }
+        guard !sessionsToPersist.isEmpty else {
+            finishClose()
+            return
+        }
+        let group = DispatchGroup()
+        for s in sessionsToPersist {
+            group.enter()
+            s.autoPersist { group.leave() }
+        }
+        group.notify(queue: .main) {
+            finishClose()
         }
     }
 
@@ -1433,12 +1536,13 @@ struct AccountCard: View {
                         }
                     }
                     if acc.supportsQuota, let q = quota, !q.listDisplayText.isEmpty {
+                        let tipParts = [q.text, q.detail, q.extra].filter { !$0.isEmpty }
                         Text(q.listDisplayText)
                             .font(.system(size: 9, weight: .medium))
                             .foregroundColor(quotaColor)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .help(q.extra.isEmpty ? q.text : "\(q.text) · \(q.extra)")
+                            .help(tipParts.joined(separator: " · "))
                     }
                 }
                 Spacer(minLength: 2)
@@ -1517,9 +1621,42 @@ struct ContentView: View {
     @State private var duplicateTarget: Account?
     @State private var manualQuotaTarget: Account?
     @State private var showCookieManager = false
+    @StateObject private var updater = MacUpdater.shared
     @State private var searchText = ""
     @State private var groupFilter: AccountGroupFilter = .all
     @State private var googleSubFilter: GoogleSubFilter = .all
+    @State private var sourceFilter: String? = nil
+
+    private var sourceFilterOptions: [SourceFilterOption] {
+        var counts: [String: Int] = [:]
+        var noneCount = 0
+        for acc in vm.accounts {
+            guard acc.type != "blank" else { continue }
+            let cb = acc.createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cb.isEmpty {
+                noneCount += 1
+            } else {
+                counts[cb, default: 0] += 1
+            }
+        }
+        var out = counts.keys
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            .map { SourceFilterOption(key: $0, label: $0, count: counts[$0] ?? 0) }
+        if noneCount > 0 {
+            out.append(SourceFilterOption(key: sourceNoneKey, label: "无来源", count: noneCount))
+        }
+        return out
+    }
+
+    private var effectiveSourceFilter: String? {
+        guard let cur = sourceFilter else { return nil }
+        return sourceFilterOptions.contains(where: { $0.key == cur }) ? cur : nil
+    }
+
+    private var currentSourceLabel: String {
+        guard let cur = effectiveSourceFilter else { return "全部来源" }
+        return sourceFilterOptions.first(where: { $0.key == cur })?.label ?? cur
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -1529,7 +1666,7 @@ struct ContentView: View {
                         .resizable()
                         .frame(width: 22, height: 22)
                         .cornerRadius(5)
-                    Text("上号器 2.0")
+                    Text("上号器 v\(appVersionLabel)")
                         .font(.system(size: 14, weight: .semibold))
                     Text("\(vm.accounts.count) 个账号 · \(vm.activeCount) 个已开")
                         .font(.system(size: 10))
@@ -1545,6 +1682,26 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: 260, alignment: .trailing)
+                Button {
+                    updater.openDialog()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: updater.availableUpdate != nil ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        Text(updater.availableUpdate.map { "更新 v\($0.version)" } ?? "检查更新")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(updater.availableUpdate != nil
+                        ? Color(red: 0.82, green: 0.22, blue: 0.18)
+                        : Color(red: 0.00, green: 0.42, blue: 0.88))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        (updater.availableUpdate != nil ? Color.red.opacity(0.09) : Color.blue.opacity(0.08)),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("检查 GitHub 新版本并一键更新")
                 Button {
                     showWebDavSync = true
                 } label: {
@@ -1597,6 +1754,7 @@ struct ContentView: View {
         )
         .onAppear {
             vm.loadInitial()
+            updater.autoCheckOnce()
             if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--export-to=") }) {
                 vm.autoExportPath = String(arg.dropFirst("--export-to=".count))
             }
@@ -1627,6 +1785,9 @@ struct ContentView: View {
                 if createdByDraft != acc.createdBy { createdByDraft = acc.createdBy }
                 if homeUrlDraft != acc.homeUrl { homeUrlDraft = acc.homeUrl }
             }
+            if let cur = sourceFilter, !sourceFilterOptions.contains(where: { $0.key == cur }) {
+                sourceFilter = nil
+            }
         }
         .fileImporter(
             isPresented: $showImporter,
@@ -1645,6 +1806,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showWebDavSync) {
             WebDavSyncSheet(vm: vm)
+        }
+        .sheet(isPresented: $updater.showSheet) {
+            MacUpdateSheet(updater: updater)
         }
         .sheet(item: $promoteTarget) { acc in
             PromoteBlankView(vm: vm, account: acc)
@@ -1702,14 +1866,60 @@ struct ContentView: View {
     private var leftPanel: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text("账号").font(.system(size: 12, weight: .semibold))
+                Text("账号").font(.system(size: 12, weight: .semibold)).fixedSize()
                 Text("\(vm.accounts.count)")
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.blue.opacity(0.06), in: Capsule())
-                Spacer()
+                    .fixedSize()
+                Spacer(minLength: 4)
+                if !sourceFilterOptions.isEmpty || effectiveSourceFilter != nil {
+                    Menu {
+                        Button {
+                            sourceFilter = nil
+                        } label: {
+                            HStack {
+                                Text("全部来源 (\(vm.accounts.filter { $0.type != "blank" }.count))")
+                                if effectiveSourceFilter == nil { Image(systemName: "checkmark") }
+                            }
+                        }
+                        Divider()
+                        ForEach(sourceFilterOptions) { opt in
+                            Button {
+                                sourceFilter = opt.key
+                            } label: {
+                                HStack {
+                                    Text("\(opt.label) (\(opt.count))")
+                                    if effectiveSourceFilter == opt.key { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 8.5))
+                            Text(currentSourceLabel)
+                                .font(.system(size: 9.5, weight: effectiveSourceFilter == nil ? .regular : .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7.5, weight: .semibold))
+                        }
+                        .foregroundColor(effectiveSourceFilter == nil ? .secondary : Color(red: 0.00, green: 0.42, blue: 0.88))
+                        .padding(.horizontal, 7)
+                        .frame(height: 21)
+                        .background(
+                            Capsule()
+                                .fill(effectiveSourceFilter == nil ? Color.gray.opacity(0.07) : Color.blue.opacity(0.11))
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(maxWidth: 132, alignment: .trailing)
+                    .help("按创建来源筛选：\(currentSourceLabel)")
+                }
                 Button {
                     vm.refresh()
                 } label: {
@@ -1823,8 +2033,15 @@ struct ContentView: View {
             ScrollView {
                 LazyVStack(spacing: 5) {
                     ForEach(vm.accounts.filter { acc in
-                        groupFilter.matches(acc)
+                        let cb = acc.createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let matchSource: Bool = {
+                            guard let sf = effectiveSourceFilter else { return true }
+                            if acc.type == "blank" { return false }
+                            return sf == sourceNoneKey ? cb.isEmpty : (cb == sf)
+                        }()
+                        return groupFilter.matches(acc)
                             && (groupFilter != .google || googleSubFilter.matches(acc))
+                            && matchSource
                             && (searchText.isEmpty
                                 || acc.name.localizedCaseInsensitiveContains(searchText)
                                 || acc.email.localizedCaseInsensitiveContains(searchText))
@@ -1858,10 +2075,7 @@ struct ContentView: View {
                             }
                             if pool.session(for: acc.email) != nil {
                                 Button("释放实例") {
-                                    pool.release(acc.email)
-                                    if vm.activeSessionKey == acc.email {
-                                        vm.activeSessionKey = nil
-                                    }
+                                    vm.releaseSession(email: acc.email)
                                     vm.status = "已释放 \(acc.name.isEmpty ? acc.email : acc.name)"
                                 }
                             }
@@ -2026,7 +2240,7 @@ struct ContentView: View {
                             promoteTarget = acc
                         }
                     },
-                    onRelease: { pool.release(key); vm.activeSessionKey = nil },
+                    onRelease: { vm.releaseSession(email: key) },
                     onStatus: { vm.status = $0 }
                 )
                 .id(key)
