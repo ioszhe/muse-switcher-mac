@@ -98,7 +98,7 @@ enum EgoSyncTarget: String, CaseIterable, Identifiable {
 
 private let sourceNoneKey = "__NONE__"
 
-private struct SourceFilterOption: Identifiable, Equatable {
+struct SourceFilterOption: Identifiable, Equatable {
     let key: String
     let label: String
     let count: Int
@@ -107,7 +107,7 @@ private struct SourceFilterOption: Identifiable, Equatable {
 
 private var appVersionLabel: String {
     (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.14"
+        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.15"
 }
 
 enum GoogleSubFilter: String, CaseIterable, Identifiable {
@@ -1603,14 +1603,147 @@ struct AccountDropDelegate: DropDelegate {
     }
 }
 
+final class TitlebarTopBarState: ObservableObject {
+    @Published var isWebFullscreen = false
+    @Published var isSystemFullscreen = false
+    @Published var leftPanelVisible: Bool = {
+        UserDefaults.standard.object(forKey: "ui.leftPanelVisible") as? Bool ?? true
+    }() {
+        didSet { UserDefaults.standard.set(leftPanelVisible, forKey: "ui.leftPanelVisible") }
+    }
+    @Published var sidebarVisible = true
+    @Published var requestShowWebDavSync = false
+}
+
+private struct TitlebarTopBarView: View {
+    @ObservedObject var vm: VM
+    @ObservedObject var updater: MacUpdater
+    @ObservedObject var barState: TitlebarTopBarState
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { barState.leftPanelVisible.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .softIconButton()
+                        .foregroundColor(barState.leftPanelVisible
+                            ? Color(red: 0.00, green: 0.51, blue: 0.98) : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("显示/隐藏左侧账号栏")
+
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 17, height: 17)
+                    .cornerRadius(4)
+                Text("上号器 v\(appVersionLabel)")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("\(vm.accounts.count) 账号 · \(vm.activeCount) 已开")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.06), in: Capsule())
+            }
+            Spacer()
+            if vm.busy { ProgressView().scaleEffect(0.45).frame(width: 14, height: 14) }
+            Text(vm.status)
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: 280, alignment: .trailing)
+            Button {
+                updater.openDialog()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: updater.availableUpdate != nil ? "arrow.down.circle.fill" : "arrow.down.circle")
+                    Text(updater.availableUpdate.map { "更新 v\($0.version)" } ?? "更新")
+                }
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(updater.availableUpdate != nil
+                    ? Color(red: 0.82, green: 0.22, blue: 0.18)
+                    : Color(red: 0.00, green: 0.42, blue: 0.88))
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(
+                    (updater.availableUpdate != nil ? Color.red.opacity(0.09) : Color.blue.opacity(0.08)),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .help("检查 GitHub 新版本并一键更新")
+            Button {
+                barState.requestShowWebDavSync = true
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                    Text("同步")
+                }
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(Color.blue.opacity(0.08), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("WebDAV 加密同步（Mac ↔ Android）")
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) { barState.sidebarVisible.toggle() }
+            } label: {
+                Image(systemName: "sidebar.right")
+                    .softIconButton()
+                    .foregroundColor(barState.sidebarVisible
+                        ? Color(red: 0.00, green: 0.51, blue: 0.98) : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help("显示/隐藏右侧账号信息栏")
+        }
+        .padding(.trailing, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .background(Color.clear)
+    }
+}
+
 struct ContentView: View {
     @StateObject private var vm = VM()
     @StateObject private var pool = BrowserPool.shared
+    @StateObject private var barState = TitlebarTopBarState()
+    @ObservedObject private var shortcutState = BuiltInShortcutState.shared
     @State private var showImporter = false
     @State private var showProfilePicker = false
     @State private var showWebDavSync = false
-    @State private var sidebarVisible = true
+    @State private var titlebarHost: NSView?
+    @State private var titlebarBg: NSView?
+    @State private var titleBarCenterY: CGFloat = 16.0
+    @State private var trafficLightLeading: CGFloat = 78.0
+    @AppStorage("ui.leftPanelWidth") private var leftPanelWidthStored: Double = 272
+    @AppStorage("ui.sidebarPanelWidth") private var sidebarPanelWidthStored: Double = 224
+    @State private var leftPanelDragStart: CGFloat?
+    @State private var sidebarPanelDragStart: CGFloat?
     @State private var hadSessions = false
+
+    private var leftPanelVisible: Bool {
+        get { barState.leftPanelVisible }
+        nonmutating set { barState.leftPanelVisible = newValue }
+    }
+    private var sidebarVisible: Bool {
+        get { barState.sidebarVisible }
+        nonmutating set { barState.sidebarVisible = newValue }
+    }
+    private var isSystemFullscreen: Bool {
+        get { barState.isSystemFullscreen }
+        nonmutating set { barState.isSystemFullscreen = newValue }
+    }
+
+    private var clampedLeftPanelWidth: CGFloat {
+        CGFloat(min(max(leftPanelWidthStored, 220), 420))
+    }
+
+    private var clampedSidebarPanelWidth: CGFloat {
+        CGFloat(min(max(sidebarPanelWidthStored, 190), 360))
+    }
     @State private var nameDraft = ""
     @State private var createdByDraft = ""
     @State private var homeUrlDraft = ""
@@ -1672,119 +1805,133 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 7) {
-                    Image(nsImage: NSApp.applicationIconImage)
-                        .resizable()
-                        .frame(width: 22, height: 22)
-                        .cornerRadius(5)
-                    Text("上号器 v\(appVersionLabel)")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text("\(vm.accounts.count) 个账号 · \(vm.activeCount) 个已开")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.blue.opacity(0.06), in: Capsule())
-                }
-                Spacer()
-                if vm.busy { ProgressView().scaleEffect(0.55) }
-                Text(vm.status)
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: 260, alignment: .trailing)
-                Button {
-                    updater.openDialog()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: updater.availableUpdate != nil ? "arrow.down.circle.fill" : "arrow.down.circle")
-                        Text(updater.availableUpdate.map { "更新 v\($0.version)" } ?? "检查更新")
-                    }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(updater.availableUpdate != nil
-                        ? Color(red: 0.82, green: 0.22, blue: 0.18)
-                        : Color(red: 0.00, green: 0.42, blue: 0.88))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        (updater.availableUpdate != nil ? Color.red.opacity(0.09) : Color.blue.opacity(0.08)),
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("检查 GitHub 新版本并一键更新")
-                Button {
-                    showWebDavSync = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                        Text("同步")
-                    }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color.blue.opacity(0.08), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("WebDAV 加密同步（Mac ↔ Android）")
-                Button {
-                    withAnimation { sidebarVisible.toggle() }
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .softIconButton()
-                        .foregroundColor(sidebarVisible
-                            ? Color(red: 0.00, green: 0.51, blue: 0.98) : .secondary)
-                }
-                .buttonStyle(.plain)
-                .help("显示/隐藏右侧边栏")
+        let webExpanded = shortcutState.isWebFullscreen && vm.activeSessionKey != nil && pool.session(for: vm.activeSessionKey) != nil
+        HStack(spacing: 0) {
+            if !webExpanded && leftPanelVisible {
+                leftPanel
+                    .frame(width: clampedLeftPanelWidth)
+                    .frame(maxHeight: .infinity)
+                PanelResizeHandle(
+                    helpText: "拖动调整左侧账号栏宽度（继续左拖收起，双击恢复默认）",
+                    onDragChanged: { delta in
+                        guard leftPanelVisible else { return }
+                        if leftPanelDragStart == nil {
+                            leftPanelDragStart = clampedLeftPanelWidth
+                        }
+                        let base = leftPanelDragStart ?? clampedLeftPanelWidth
+                        let raw = base + delta
+                        if raw < 145 {
+                            leftPanelDragStart = nil
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                leftPanelVisible = false
+                            }
+                            vm.status = "已收起左侧账号栏，点左上角图标可重新展开"
+                            return
+                        }
+                        leftPanelWidthStored = Double(min(max(raw, 220), 420))
+                    },
+                    onDragEnded: { leftPanelDragStart = nil },
+                    onDoubleClick: { leftPanelWidthStored = 272 }
+                )
+                .zIndex(2)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-            .glassPanel(corner: 14)
-            .layoutPriority(1)
-
-            HStack(spacing: 10) {
-                leftPanel.frame(width: 272).frame(maxHeight: .infinity)
-                centerPanel.frame(maxWidth: .infinity, maxHeight: .infinity)
-                if sidebarVisible {
-                    sidebarPanel.frame(width: 224).frame(maxHeight: .infinity)
-                }
+            centerPanel(isWebFullscreen: webExpanded)
+                .frame(minWidth: webExpanded ? nil : 360, maxWidth: .infinity, maxHeight: .infinity)
+            if !webExpanded && sidebarVisible {
+                PanelResizeHandle(
+                    helpText: "拖动调整右侧账号信息栏宽度（继续右拖收起，双击恢复默认）",
+                    onDragChanged: { delta in
+                        guard sidebarVisible else { return }
+                        if sidebarPanelDragStart == nil {
+                            sidebarPanelDragStart = clampedSidebarPanelWidth
+                        }
+                        let base = sidebarPanelDragStart ?? clampedSidebarPanelWidth
+                        let raw = base - delta
+                        if raw < 125 {
+                            sidebarPanelDragStart = nil
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                sidebarVisible = false
+                            }
+                            vm.status = "已收起右侧信息栏，点右上角图标可重新展开"
+                            return
+                        }
+                        sidebarPanelWidthStored = Double(min(max(raw, 190), 360))
+                    },
+                    onDragEnded: { sidebarPanelDragStart = nil },
+                    onDoubleClick: { sidebarPanelWidthStored = 224 }
+                )
+                .zIndex(2)
+                sidebarPanel
+                    .frame(width: clampedSidebarPanelWidth)
+                    .frame(maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(12)
+        .padding(0)
         .frame(minWidth: 1040, minHeight: 680)
-        .clipped()
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.965, green: 0.968, blue: 1.0),
-                         Color(red: 0.925, green: 0.936, blue: 1.0)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-        )
+        .background(Color(NSColor.windowBackgroundColor))
+        .onChange(of: barState.requestShowWebDavSync) { req in
+            if req {
+                showWebDavSync = true
+                barState.requestShowWebDavSync = false
+            }
+        }
+        .onChange(of: webExpanded) { exp in
+            barState.isWebFullscreen = exp
+            titlebarHost?.isHidden = exp
+            titlebarBg?.isHidden = exp
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
+            if let win = note.object as? NSWindow, PopupWindowController.controller(for: win) == nil {
+                isSystemFullscreen = true
+                layoutTitlebarTopBar(in: win)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+            if let win = note.object as? NSWindow, PopupWindowController.controller(for: win) == nil {
+                isSystemFullscreen = false
+                syncWindowButtonMetrics(win)
+                layoutTitlebarTopBar(in: win)
+            }
+        }
         .onAppear {
             vm.loadInitial()
             updater.autoCheckOnce()
+            shortcutState.onStatus = { [weak vm] msg in
+                vm?.status = msg
+            }
+            shortcutState.syncActiveSession(vm.activeSessionKey)
+            shortcutState.startEscMonitor()
             if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--export-to=") }) {
                 vm.autoExportPath = String(arg.dropFirst("--export-to=".count))
             }
             DispatchQueue.main.async {
-                if let w = NSApp.windows.first {
-                    w.setContentSize(NSSize(width: 1200, height: 740))
+                if let w = NSApp.windows.first(where: { $0.canBecomeMain && PopupWindowController.controller(for: $0) == nil }) ?? NSApp.windows.first {
                     w.titleVisibility = .hidden
                     w.titlebarAppearsTransparent = true
+                    w.setContentSize(NSSize(width: 1200, height: 740))
                     w.center()
+                    isSystemFullscreen = w.styleMask.contains(.fullScreen)
+                    syncWindowButtonMetrics(w)
+                    installTitlebarTopBarIfNeeded(in: w)
                 }
             }
+        }
+        .onDisappear {
+            shortcutState.stopEscMonitor()
         }
         .onReceive(pool.$sessions) { sessions in
             let has = !sessions.isEmpty
             if has != hadSessions {
                 hadSessions = has
                 withAnimation { sidebarVisible = !has }
+            }
+            DispatchQueue.main.async {
+                shortcutState.syncActiveSession(vm.activeSessionKey)
+            }
+        }
+        .onChange(of: vm.activeSessionKey) { _ in
+            DispatchQueue.main.async {
+                shortcutState.syncActiveSession(vm.activeSessionKey)
             }
         }
         .onChange(of: vm.selected) { _ in
@@ -2250,23 +2397,117 @@ struct ContentView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
         }
-        .glassPanel()
+        .background(Color(red: 0.968, green: 0.973, blue: 0.988))
     }
 
-    private var centerPanel: some View {
+    private func installTitlebarTopBarIfNeeded(in window: NSWindow) {
+        guard titlebarHost == nil,
+              let closeBtn = window.standardWindowButton(.closeButton),
+              let titlebarView = closeBtn.superview else { return }
+
+        let bg = NSView(frame: titlebarView.bounds)
+        bg.wantsLayer = true
+        bg.layer?.backgroundColor = NSColor(red: 0.968, green: 0.973, blue: 0.988, alpha: 1.0).cgColor
+        bg.autoresizingMask = [.width, .height]
+        let sep = NSView(frame: NSRect(x: 0, y: 0, width: titlebarView.bounds.width, height: 0.8))
+        sep.wantsLayer = true
+        sep.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.08).cgColor
+        sep.autoresizingMask = [.width, .maxYMargin]
+        bg.addSubview(sep)
+        titlebarView.addSubview(bg, positioned: .below, relativeTo: closeBtn)
+        self.titlebarBg = bg
+
+        let topView = TitlebarTopBarView(vm: vm, updater: updater, barState: barState)
+        let host = NSHostingView(rootView: topView)
+        host.autoresizingMask = [.width, .height]
+        titlebarView.addSubview(host, positioned: .above, relativeTo: bg)
+        self.titlebarHost = host
+
+        layoutTitlebarTopBar(in: window)
+    }
+
+    private func layoutTitlebarTopBar(in window: NSWindow) {
+        guard let closeBtn = window.standardWindowButton(.closeButton),
+              let titlebarView = closeBtn.superview,
+              let host = titlebarHost else { return }
+        let leading: CGFloat = isSystemFullscreen ? 10 : trafficLightLeading
+        let w = max(0, titlebarView.bounds.width - leading)
+        host.frame = NSRect(x: leading, y: 0, width: w, height: titlebarView.bounds.height)
+        titlebarBg?.frame = titlebarView.bounds
+        let webExpanded = shortcutState.isWebFullscreen && vm.activeSessionKey != nil && pool.session(for: vm.activeSessionKey) != nil
+        host.isHidden = webExpanded
+        titlebarBg?.isHidden = webExpanded
+    }
+
+    private func syncWindowButtonMetrics(_ window: NSWindow) {
+        if let closeBtn = window.standardWindowButton(.closeButton) {
+            let f = closeBtn.convert(closeBtn.bounds, to: nil)
+            let centerFromTop = window.frame.height - f.midY
+            if centerFromTop >= 12 && centerFromTop <= 30 {
+                titleBarCenterY = centerFromTop
+            }
+            if let zoomBtn = window.standardWindowButton(.zoomButton) {
+                let zf = zoomBtn.convert(zoomBtn.bounds, to: nil)
+                let leading = zf.maxX + f.minX
+                if leading >= 60 && leading <= 110 {
+                    trafficLightLeading = leading
+                }
+            }
+        }
+    }
+
+    private func centerPanel(isWebFullscreen: Bool) -> some View {
         VStack(spacing: 0) {
             if let key = vm.activeSessionKey,
                let s = pool.session(for: key) {
                 SessionToolbarView(
                     session: s,
                     title: key.hasPrefix("__blank_") ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key),
+                    activeKey: key,
+                    accounts: vm.accounts,
+                    openSessionKeys: Set(pool.sessions.keys),
+                    quotas: vm.quotas,
+                    sourceFilter: $sourceFilter,
+                    sourceFilterOptions: sourceFilterOptions,
+                    isWebFullscreen: isWebFullscreen,
+                    isSystemFullscreen: isSystemFullscreen,
+                    titleBarCenterY: titleBarCenterY,
+                    trafficLightLeading: trafficLightLeading,
+                    onSwitchAccount: { acc in
+                        if acc.email == key { return }
+                        if pool.session(for: acc.email) != nil {
+                            vm.selected = acc.email
+                            vm.activeSessionKey = acc.email
+                            let label = acc.type == "blank" ? "空白隔离页" : (acc.name.isEmpty ? acc.email : acc.name)
+                            vm.status = "已切换到 \(label)"
+                            return
+                        }
+                        if acc.type == "cookie" || acc.type == "blank" {
+                            if vm.busy {
+                                vm.status = "正在打开其他账号，请稍候"
+                                return
+                            }
+                            vm.selected = acc.email
+                            vm.openInternal()
+                        } else {
+                            vm.status = "\(acc.email) 无 cookie 文件，请先从 ego 同步导出"
+                        }
+                    },
+                    onToggleWebFullscreen: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            shortcutState.toggleWebFullscreen()
+                        }
+                    },
                     onCookieManager: { showCookieManager = true },
                     onPromote: {
                         if let acc = vm.accounts.first(where: { $0.email == key }) {
                             promoteTarget = acc
                         }
                     },
-                    onRelease: { vm.releaseSession(email: key) },
+                    onRelease: {
+                        shortcutState.isWebFullscreen = false
+                        vm.releaseSession(email: key)
+                    },
                     onStatus: { vm.status = $0 }
                 )
                 .id(key)
@@ -2284,8 +2525,11 @@ struct ContentView: View {
                 )
             }
             if let key = vm.activeSessionKey, let s = pool.session(for: key) {
-                AnyView(IsolatedBrowserView(session: s))
-                    .id(key)
+                let label = key.hasPrefix("__blank_") ? "空白隔离页" : (vm.accounts.first(where: { $0.email == key })?.name.isEmpty == false ? vm.accounts.first(where: { $0.email == key })!.name : key)
+                SessionTabBarView(session: s)
+                    .id("tabs_\(key)")
+                SessionSplitWorkspaceView(session: s, accountTitle: label, onStatus: { vm.status = $0 })
+                    .id("content_\(key)")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 8) {
@@ -2307,8 +2551,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .glassPanel()
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .background(Color(NSColor.windowBackgroundColor))
     }
 
     private var sidebarPanel: some View {
@@ -2626,8 +2869,7 @@ struct ContentView: View {
                 .padding(.bottom, 12)
         }
         .frame(maxHeight: .infinity)
-        .glassPanel()
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .background(Color(red: 0.968, green: 0.973, blue: 0.988))
     }
 
     private var dateFormatter: DateFormatter = {
@@ -3343,22 +3585,84 @@ struct ChangeEmailView: View {
 struct SessionToolbarView: View {
     @ObservedObject var session: BrowserSession
     let title: String
+    let activeKey: String
+    let accounts: [Account]
+    let openSessionKeys: Set<String>
+    let quotas: [String: QuotaInfo]
+    @Binding var sourceFilter: String?
+    let sourceFilterOptions: [SourceFilterOption]
+    let isWebFullscreen: Bool
+    let isSystemFullscreen: Bool
+    let titleBarCenterY: CGFloat
+    let trafficLightLeading: CGFloat
+    let onSwitchAccount: (Account) -> Void
+    let onToggleWebFullscreen: () -> Void
     let onCookieManager: () -> Void
     let onPromote: () -> Void
     let onRelease: () -> Void
     let onStatus: (String) -> Void
 
     @State private var addressDraft = ""
+    @State private var showAccountPicker = false
+    @State private var isHoveringAccount = false
     @FocusState private var isEditingURL: Bool
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(Color(red: 0.12, green: 0.78, blue: 0.45))
-                .frame(width: 6, height: 6)
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .lineLimit(1)
-                .frame(maxWidth: 110, alignment: .leading)
+            if isWebFullscreen {
+                Button {
+                    showAccountPicker.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle().fill(Color(red: 0.12, green: 0.78, blue: 0.45))
+                            .frame(width: 6, height: 6)
+                        Text(title)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: 155, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(isHoveringAccount || showAccountPicker
+                                ? Color.blue.opacity(0.08) : Color.clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringAccount = $0 }
+                .help("点击弹出账号列表并切换账号")
+                .popover(isPresented: $showAccountPicker, arrowEdge: .bottom) {
+                    AccountSwitcherPopover(
+                        accounts: accounts,
+                        activeKey: activeKey,
+                        openSessionKeys: openSessionKeys,
+                        quotas: quotas,
+                        sourceFilter: $sourceFilter,
+                        sourceFilterOptions: sourceFilterOptions,
+                        onSelect: { acc in
+                            showAccountPicker = false
+                            onSwitchAccount(acc)
+                        }
+                    )
+                }
+            } else {
+                HStack(spacing: 5) {
+                    Circle().fill(Color(red: 0.12, green: 0.78, blue: 0.45))
+                        .frame(width: 6, height: 6)
+                    Text(title)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 4)
+                .frame(maxWidth: 120, alignment: .leading)
+            }
 
             HStack(spacing: 1) {
                 Button { session.goBack() } label: {
@@ -3424,6 +3728,35 @@ struct SessionToolbarView: View {
                     .pillButton(primary: true)
                     .fixedSize()
             }
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    session.toggleMuseSidebar()
+                }
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("Muse")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(session.isMuseSidebarOpen
+                    ? Color(red: 0.00, green: 0.42, blue: 0.88) : .primary)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 23)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(session.isMuseSidebarOpen ? Color.blue.opacity(0.12) : Color.gray.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(session.isMuseSidebarOpen ? Color.blue.opacity(0.28) : Color.clear, lineWidth: 0.8)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("打开/收起 Muse 网页侧边栏（共享当前账号登录态；非 Chrome 扩展，不支持自动操控左侧网页）")
+
             Button("Cookie") { onCookieManager() }
                 .pillButton()
                 .fixedSize()
@@ -3434,14 +3767,28 @@ struct SessionToolbarView: View {
                 Image(systemName: "arrow.clockwise").softIconButton()
             }
             .buttonStyle(.plain)
-            .help("刷新当前页面")
+            .help("刷新当前页面（⌘R，强制刷新 ⌘⇧R）")
+
+            Button {
+                onToggleWebFullscreen()
+            } label: {
+                Image(systemName: isWebFullscreen
+                    ? "arrow.down.right.and.arrow.up.left"
+                    : "arrow.up.left.and.arrow.down.right")
+                    .softIconButton()
+                    .foregroundColor(isWebFullscreen
+                        ? Color(red: 0.00, green: 0.51, blue: 0.98) : .primary)
+            }
+            .buttonStyle(.plain)
+            .help(isWebFullscreen ? "退出网页全屏（⌘⇧F / Esc）" : "网页全屏铺满窗口（⌘⇧F）")
 
             Button("释放此页") { onRelease() }
                 .pillButton()
                 .fixedSize()
         }
-        .padding(.horizontal, 10)
-        .frame(height: 44)
+        .padding(.leading, (isWebFullscreen && !isSystemFullscreen) ? trafficLightLeading : 10)
+        .padding(.trailing, 10)
+        .frame(height: (isWebFullscreen && !isSystemFullscreen) ? max(30, titleBarCenterY * 2) : 42)
         .overlay(
             Rectangle().fill(Color.gray.opacity(0.10)).frame(height: 0.8),
             alignment: .bottom
@@ -3452,6 +3799,21 @@ struct SessionToolbarView: View {
         .onChange(of: session.currentURL) { newValue in
             if !isEditingURL {
                 addressDraft = newValue
+            }
+        }
+        .onChange(of: session.activeTabID) { _ in
+            addressDraft = session.currentURL
+            isEditingURL = false
+        }
+        .onChange(of: session.focusURLRequestID) { _ in
+            addressDraft = session.currentURL
+            DispatchQueue.main.async {
+                isEditingURL = true
+            }
+        }
+        .onChange(of: isWebFullscreen) { full in
+            if !full {
+                showAccountPicker = false
             }
         }
         .onChange(of: isEditingURL) { editing in
@@ -3479,6 +3841,866 @@ struct SessionToolbarView: View {
         } else {
             onStatus("无效地址：\(trimmed)")
         }
+    }
+}
+
+// MARK: - 内置页多标签栏与新标签页
+private struct SessionTabBarView: View {
+    @ObservedObject var session: BrowserSession
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(session.tabs) { tab in
+                        SessionTabItemView(
+                            tab: tab,
+                            isActive: tab.id == session.activeTabID,
+                            canClose: session.tabs.count > 1 || !tab.isNewTabPage,
+                            onSelect: { session.selectTab(tab.id) },
+                            onClose: { session.closeTab(tab.id) }
+                        )
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+
+            Button {
+                session.newTab(focusAddressBar: true)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 24, height: 22)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.gray.opacity(0.08)))
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("新建标签页（⌘T）")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 30)
+        .background(Color.gray.opacity(0.035))
+        .overlay(
+            Rectangle().fill(Color.gray.opacity(0.10)).frame(height: 0.8),
+            alignment: .bottom
+        )
+    }
+}
+
+private struct SessionTabItemView: View {
+    @ObservedObject var tab: BrowserTab
+    let isActive: Bool
+    let canClose: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if tab.isLoading {
+                ProgressView()
+                    .scaleEffect(0.45)
+                    .frame(width: 11, height: 11)
+            } else {
+                Image(systemName: tab.isNewTabPage ? "plus.square" : "globe")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(isActive ? Color(red: 0.00, green: 0.42, blue: 0.88) : .secondary.opacity(0.8))
+            }
+
+            Text(tab.displayTitle)
+                .font(.system(size: 10.5, weight: isActive ? .semibold : .regular))
+                .foregroundColor(isActive ? .primary : .secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 2)
+
+            if canClose && (isActive || hovering) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 15, height: 15)
+                        .background(Circle().fill(Color.gray.opacity(hovering ? 0.16 : 0.08)))
+                }
+                .buttonStyle(.plain)
+                .help("关闭此标签页")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(minWidth: 108, maxWidth: 190, minHeight: 22, maxHeight: 22)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isActive ? Color.white : (hovering ? Color.white.opacity(0.55) : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isActive ? Color.blue.opacity(0.24) : Color.gray.opacity(hovering ? 0.18 : 0.0), lineWidth: 0.8)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 6))
+        .onTapGesture { onSelect() }
+        .onHover { hovering = $0 }
+        .help(tab.currentURL.isEmpty ? tab.displayTitle : "\(tab.displayTitle)\n\(tab.currentURL)")
+    }
+}
+
+private struct SessionSplitWorkspaceView: View {
+    @ObservedObject var session: BrowserSession
+    let accountTitle: String
+    let onStatus: (String) -> Void
+
+    @AppStorage("ui.museSidebarWidth") private var storedWidth: Double = 380
+    @State private var dragStartWidth: CGFloat?
+
+    private var clampedWidth: CGFloat {
+        CGFloat(min(max(storedWidth, 280), 640))
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if session.isFindBarVisible {
+                    FindInPageBar(session: session)
+                }
+                SessionTabContentView(session: session, accountTitle: accountTitle, onStatus: onStatus)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if session.isMuseSidebarOpen {
+                PanelResizeHandle(
+                    helpText: "拖动调整 Muse 侧边栏宽度（继续右拖收起，双击恢复默认）",
+                    onDragChanged: { delta in
+                        guard session.isMuseSidebarOpen else { return }
+                        if dragStartWidth == nil {
+                            dragStartWidth = clampedWidth
+                        }
+                        let base = dragStartWidth ?? clampedWidth
+                        let raw = base - delta
+                        if raw < 185 {
+                            dragStartWidth = nil
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                session.isMuseSidebarOpen = false
+                            }
+                            onStatus("已收起 Muse 侧边栏，点工具栏「Muse」可重新展开")
+                            return
+                        }
+                        storedWidth = Double(min(max(raw, 280), 640))
+                    },
+                    onDragEnded: {
+                        dragStartWidth = nil
+                    },
+                    onDoubleClick: {
+                        storedWidth = 380
+                    }
+                )
+                .zIndex(2)
+
+                MuseSidebarPanelView(session: session, onStatus: onStatus)
+                    .frame(width: clampedWidth)
+                    .frame(maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct PanelResizeHandle: View {
+    let helpText: String
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: () -> Void
+    var onDoubleClick: (() -> Void)? = nil
+    @State private var hovering = false
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.black.opacity(0.09))
+            .frame(width: 0.8)
+            .frame(maxHeight: .infinity)
+            .overlay(
+                ZStack {
+                    if hovering {
+                        Rectangle()
+                            .fill(Color(red: 0.00, green: 0.51, blue: 0.98).opacity(0.65))
+                            .frame(width: 2)
+                            .frame(maxHeight: .infinity)
+                    }
+                    Color.clear
+                }
+                .frame(width: 8)
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    hovering = inside
+                    if inside {
+                        NSCursor.resizeLeftRight.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+                .onTapGesture(count: 2) {
+                    onDoubleClick?()
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 1)
+                        .onChanged { value in
+                            onDragChanged(value.translation.width)
+                        }
+                        .onEnded { _ in
+                            onDragEnded()
+                        }
+                )
+            )
+            .onDisappear {
+                if hovering {
+                    hovering = false
+                    NSCursor.pop()
+                }
+            }
+            .help(helpText)
+    }
+}
+
+private struct MuseSidebarPanelView: View {
+    @ObservedObject var session: BrowserSession
+    let onStatus: (String) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                Text("Muse 侧边栏")
+                    .font(.system(size: 11.5, weight: .semibold))
+                if session.isMuseSidebarLoading {
+                    ProgressView()
+                        .scaleEffect(0.45)
+                        .frame(width: 12, height: 12)
+                }
+                Spacer(minLength: 4)
+
+                Button {
+                    let target = session.currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !target.isEmpty else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(target, forType: .string)
+                    onStatus("已复制左侧页面链接，可直接粘贴给 Muse")
+                } label: {
+                    Image(systemName: "link")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(session.currentURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(session.currentURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1)
+                .help("复制左侧当前网页链接（方便粘贴给 Muse）")
+
+                Button {
+                    session.goHomeMuseSidebar()
+                } label: {
+                    Image(systemName: "house")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("回到 muse.ai")
+
+                Button {
+                    session.expandMuseSidebarToMainTab()
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("放大到主标签页打开（并收起侧边栏）")
+
+                Button {
+                    session.reloadMuseSidebar()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("刷新 Muse 侧边栏")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        session.isMuseSidebarOpen = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("收起 Muse 侧边栏")
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(Color.white.opacity(0.92))
+            .overlay(
+                Rectangle().fill(Color.gray.opacity(0.12)).frame(height: 0.8),
+                alignment: .bottom
+            )
+
+            IsolatedBrowserView(session: session, webView: session.ensureMuseSidebarWebView())
+                .id("muse_sidebar_\(session.email)")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Color(NSColor.windowBackgroundColor))
+    }
+}
+
+private struct FindInPageBar: View {
+    @ObservedObject var session: BrowserSession
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
+
+            TextField("在页面中查找…", text: $session.findQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5))
+                .frame(minWidth: 160, maxWidth: 260)
+                .focused($isFocused)
+                .onSubmit {
+                    session.performFind(backwards: false)
+                }
+
+            if !session.findStatusText.isEmpty {
+                Text(session.findStatusText)
+                    .font(.system(size: 10))
+                    .foregroundColor(.red.opacity(0.85))
+                    .fixedSize()
+            }
+
+            Button {
+                session.findMatchCase.toggle()
+                if !session.findQuery.isEmpty {
+                    session.performFind(backwards: false)
+                }
+            } label: {
+                Text("Aa")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(session.findMatchCase ? Color(red: 0.00, green: 0.42, blue: 0.88) : .secondary)
+                    .padding(.horizontal, 5)
+                    .frame(height: 20)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(session.findMatchCase ? Color.blue.opacity(0.12) : Color.clear)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("区分大小写")
+
+            Button {
+                session.performFind(backwards: true)
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(session.findQuery.isEmpty)
+            .help("上一个匹配")
+
+            Button {
+                session.performFind(backwards: false)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(session.findQuery.isEmpty)
+            .help("下一个匹配（Enter）")
+
+            Spacer(minLength: 4)
+
+            Button {
+                session.closeFindBar()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("关闭查找条（Esc）")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(Color.white.opacity(0.95))
+        .overlay(
+            Rectangle().fill(Color.gray.opacity(0.14)).frame(height: 0.8),
+            alignment: .bottom
+        )
+        .onAppear {
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
+        .onChange(of: session.focusFindRequestID) { _ in
+            DispatchQueue.main.async {
+                isFocused = true
+            }
+        }
+        .onChange(of: session.findQuery) { newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                session.findStatusText = ""
+            }
+        }
+    }
+}
+
+private struct SessionTabContentView: View {
+    @ObservedObject var session: BrowserSession
+    let accountTitle: String
+    let onStatus: (String) -> Void
+
+    var body: some View {
+        let currentTab = session.activeTab
+        TabHostWrapper(session: session, tab: currentTab, accountTitle: accountTitle, onStatus: onStatus)
+            .id(currentTab.id)
+    }
+}
+
+private struct TabHostWrapper: View {
+    let session: BrowserSession
+    @ObservedObject var tab: BrowserTab
+    let accountTitle: String
+    let onStatus: (String) -> Void
+
+    var body: some View {
+        if tab.isNewTabPage {
+            NewTabLandingView(accountTitle: accountTitle, isBlank: session.isBlank) { url, label in
+                if session.navigate(url, in: tab) {
+                    onStatus("正在打开 \(label)")
+                }
+            }
+        } else {
+            IsolatedBrowserView(session: session, webView: tab.webView)
+        }
+    }
+}
+
+private struct NewTabLandingView: View {
+    let accountTitle: String
+    let isBlank: Bool
+    let onOpenSite: (String, String) -> Void
+
+    private let shortcuts: [(label: String, subtitle: String, url: String, color: Color)] = [
+        ("Muse", "muse.ai", "https://muse.ai/", Color(red: 0.00, green: 0.42, blue: 0.88)),
+        ("Gemini", "gemini.google.com", "https://gemini.google.com/app", Color(red: 0.43, green: 0.28, blue: 0.85)),
+        ("Antigravity", "antigravity.google.com", "https://antigravity.google.com/", Color(red: 0.20, green: 0.56, blue: 0.48)),
+        ("163 邮箱", "mail.163.com", "https://mail.163.com/", Color(red: 0.78, green: 0.22, blue: 0.22)),
+        ("Gmail", "mail.google.com", "https://mail.google.com/", Color(red: 0.82, green: 0.30, blue: 0.25)),
+        ("Outlook", "outlook.live.com", "https://outlook.live.com/mail/", Color(red: 0.00, green: 0.47, blue: 0.83))
+    ]
+
+    var body: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 6) {
+                Image(systemName: "plus.square.on.square")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundColor(Color(red: 0.00, green: 0.51, blue: 0.98).opacity(0.65))
+                Text("新标签页 · \(accountTitle)")
+                    .font(.system(size: 14, weight: .semibold))
+                Text(isBlank
+                    ? "当前为空白隔离环境，可在上方输入网址或点击常用站点"
+                    : "与当前账号共享隔离环境与 Cookie，可在上方输入网址或点击常用站点")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            LazyVGrid(columns: [GridItem(.fixed(160)), GridItem(.fixed(160)), GridItem(.fixed(160))], spacing: 10) {
+                ForEach(shortcuts, id: \.url) { item in
+                    Button {
+                        onOpenSite(item.url, item.label)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(item.color.opacity(0.16))
+                                .frame(width: 28, height: 28)
+                                .overlay(
+                                    Text(String(item.label.prefix(1)))
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(item.color)
+                                )
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.label)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                Text(item.subtitle)
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.85)))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.14), lineWidth: 0.8))
+                        .contentShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(NSColor.windowBackgroundColor))
+    }
+}
+
+// MARK: - 内置页左上角快捷账号切换弹层
+private struct AccountSwitcherPopover: View {
+    let accounts: [Account]
+    let activeKey: String
+    let openSessionKeys: Set<String>
+    let quotas: [String: QuotaInfo]
+    @Binding var sourceFilter: String?
+    let sourceFilterOptions: [SourceFilterOption]
+    let onSelect: (Account) -> Void
+
+    @State private var query = ""
+
+    private var effectiveSourceFilter: String? {
+        guard let cur = sourceFilter else { return nil }
+        return sourceFilterOptions.contains(where: { $0.key == cur }) ? cur : nil
+    }
+
+    private var filtered: [Account] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return accounts.filter { acc in
+            let cb = acc.createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchSource: Bool = {
+                guard let sf = effectiveSourceFilter else { return true }
+                if acc.type == "blank" { return false }
+                return sf == sourceNoneKey ? cb.isEmpty : (cb == sf)
+            }()
+            guard matchSource else { return false }
+            guard !q.isEmpty else { return true }
+            return acc.name.localizedCaseInsensitiveContains(q)
+                || acc.email.localizedCaseInsensitiveContains(q)
+                || acc.createdBy.localizedCaseInsensitiveContains(q)
+                || acc.siteEnum.displayName.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var openAccounts: [Account] {
+        filtered.filter { openSessionKeys.contains($0.email) }
+    }
+
+    private var otherAccounts: [Account] {
+        filtered.filter { !openSessionKeys.contains($0.email) }
+    }
+
+    private var groupedOtherAccounts: [(id: String, title: String, items: [Account])] {
+        if effectiveSourceFilter != nil {
+            return otherAccounts.isEmpty ? [] : [(id: "__filtered__", title: "未打开 (\(otherAccounts.count))", items: otherAccounts)]
+        }
+        var bySource: [String: [Account]] = [:]
+        var noSource: [Account] = []
+        var blanks: [Account] = []
+        for acc in otherAccounts {
+            if acc.type == "blank" {
+                blanks.append(acc)
+            } else {
+                let cb = acc.createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cb.isEmpty {
+                    noSource.append(acc)
+                } else {
+                    bySource[cb, default: []].append(acc)
+                }
+            }
+        }
+        var groups: [(id: String, title: String, items: [Account])] = []
+        for key in bySource.keys.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) {
+            let items = bySource[key] ?? []
+            groups.append((id: "src:\(key)", title: "\(key) (\(items.count))", items: items))
+        }
+        if !noSource.isEmpty {
+            groups.append((id: sourceNoneKey, title: "无来源 (\(noSource.count))", items: noSource))
+        }
+        if !blanks.isEmpty {
+            groups.append((id: "__blank__", title: "空白隔离页 (\(blanks.count))", items: blanks))
+        }
+        return groups
+    }
+
+    private var listHeight: CGFloat {
+        let rows = filtered.count
+        if rows == 0 { return 90 }
+        let headerCount = (openAccounts.isEmpty ? 0 : 1) + groupedOtherAccounts.count
+        let est = CGFloat(rows) * 46 + CGFloat(headerCount) * 24 + 14
+        return min(max(est, 90), 420)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                TextField("搜索备注、邮箱、来源或站点", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.gray.opacity(0.08)))
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+
+            if !sourceFilterOptions.isEmpty || effectiveSourceFilter != nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        sourceChip(
+                            label: "全部",
+                            count: accounts.count,
+                            selected: effectiveSourceFilter == nil,
+                            icon: nil
+                        ) {
+                            sourceFilter = nil
+                        }
+                        ForEach(sourceFilterOptions) { opt in
+                            sourceChip(
+                                label: opt.label,
+                                count: opt.count,
+                                selected: effectiveSourceFilter == opt.key,
+                                icon: opt.key == sourceNoneKey ? nil : "desktopcomputer"
+                            ) {
+                                sourceFilter = (effectiveSourceFilter == opt.key) ? nil : opt.key
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+            }
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    if !openAccounts.isEmpty {
+                        sectionHeader("已打开 (\(openAccounts.count))")
+                        ForEach(openAccounts) { acc in
+                            AccountSwitcherRow(
+                                acc: acc,
+                                isCurrent: acc.email == activeKey,
+                                isOpen: true,
+                                quota: quotas[acc.email],
+                                onTap: { onSelect(acc) }
+                            )
+                        }
+                    }
+                    ForEach(groupedOtherAccounts, id: \.id) { group in
+                        sectionHeader(group.title, icon: (group.id.hasPrefix("src:") ? "desktopcomputer" : nil))
+                        ForEach(group.items) { acc in
+                            AccountSwitcherRow(
+                                acc: acc,
+                                isCurrent: acc.email == activeKey,
+                                isOpen: false,
+                                quota: quotas[acc.email],
+                                onTap: { onSelect(acc) }
+                            )
+                        }
+                    }
+                    if filtered.isEmpty {
+                        Text("未找到匹配的账号")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 10)
+            }
+            .frame(height: listHeight)
+        }
+        .frame(width: 340)
+    }
+
+    private func sourceChip(label: String, count: Int, selected: Bool, icon: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if let icon = icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 8.5))
+                }
+                Text("\(label) \(count)")
+                    .font(.system(size: 10, weight: selected ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .foregroundColor(selected ? Color(red: 0.00, green: 0.42, blue: 0.88) : .secondary)
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(
+                Capsule()
+                    .fill(selected ? Color.blue.opacity(0.12) : Color.gray.opacity(0.08))
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sectionHeader(_ text: String, icon: String? = nil) -> some View {
+        HStack(spacing: 4) {
+            if let icon = icon {
+                Image(systemName: icon)
+                    .font(.system(size: 8.5))
+                    .foregroundColor(.secondary.opacity(0.8))
+            }
+            Text(text)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 5)
+        .padding(.bottom, 1)
+    }
+}
+
+private struct AccountSwitcherRow: View {
+    let acc: Account
+    let isCurrent: Bool
+    let isOpen: Bool
+    let quota: QuotaInfo?
+    let onTap: () -> Void
+
+    @State private var hovering = false
+
+    private var canOpenDirectly: Bool {
+        isOpen || acc.type == "cookie" || acc.type == "blank"
+    }
+
+    private var displayTitle: String {
+        if acc.type == "blank" {
+            return acc.name.isEmpty ? "空白隔离页" : acc.name
+        }
+        return acc.name.isEmpty ? acc.email : acc.name
+    }
+
+    private var sourceLabel: String {
+        acc.createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isOpen ? Color(red: 0.12, green: 0.78, blue: 0.45) : Color.gray.opacity(0.32))
+                    .frame(width: 6, height: 6)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 5) {
+                        Text(displayTitle)
+                            .font(.system(size: 11.5, weight: isCurrent ? .semibold : .medium))
+                            .foregroundColor(isCurrent ? Color(red: 0.00, green: 0.42, blue: 0.88) : (canOpenDirectly ? .primary : .secondary))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if acc.type != "blank" {
+                            Text(acc.siteEnum.displayName)
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundColor(acc.siteEnum.badgeColor)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(acc.siteEnum.badgeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                                .fixedSize()
+                        } else {
+                            Text("空白")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.gray.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                                .fixedSize()
+                        }
+                        if acc.type != "blank", !sourceLabel.isEmpty {
+                            Spacer(minLength: 4)
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 7.5))
+                                    .foregroundColor(.secondary.opacity(0.75))
+                                Text(sourceLabel)
+                                    .font(.system(size: 8.5))
+                                    .foregroundColor(.secondary.opacity(0.85))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .help("创建来源：\(sourceLabel)")
+                        }
+                    }
+                    HStack(spacing: 5) {
+                        if !acc.name.isEmpty || acc.type == "blank" {
+                            Text(acc.email)
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if !canOpenDirectly {
+                            Text("无 Cookie")
+                                .font(.system(size: 9))
+                                .foregroundColor(.orange)
+                        } else if let q = quota, let rem = q.remainingTokensLabel {
+                            Text(rem)
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if isCurrent {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(isCurrent ? Color.blue.opacity(0.09) : (hovering ? Color.gray.opacity(0.08) : Color.clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -4288,7 +5510,75 @@ private struct CookieEditorSheet: View {
 
 @main
 struct ShanghaoqiApp: App {
+    @ObservedObject private var shortcutState = BuiltInShortcutState.shared
+
     var body: some Scene {
         WindowGroup { ContentView() }
+            .windowStyle(.hiddenTitleBar)
+            .commands {
+                CommandMenu("内置页") {
+                    Button("新建标签页") {
+                        shortcutState.newTabInActiveSession()
+                    }
+                    .keyboardShortcut("t", modifiers: .command)
+                    .disabled(!shortcutState.canNewTab)
+
+                    Button("定位地址栏") {
+                        shortcutState.focusAddressBarInActiveSession()
+                    }
+                    .keyboardShortcut("l", modifiers: .command)
+                    .disabled(!shortcutState.canControlMainSession)
+
+                    Button("页面内查找…") {
+                        shortcutState.toggleFindBarInActiveSession()
+                    }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(!shortcutState.canControlMainSession)
+
+                    Divider()
+
+                    Button("刷新当前页") {
+                        shortcutState.reloadActivePage(force: false)
+                    }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(!shortcutState.canReloadActivePage)
+
+                    Button("强制刷新当前页") {
+                        shortcutState.reloadActivePage(force: true)
+                    }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(!shortcutState.canReloadActivePage)
+
+                    Divider()
+
+                    Button("放大") {
+                        shortcutState.adjustZoom(delta: 0.1)
+                    }
+                    .keyboardShortcut("=", modifiers: .command)
+                    .disabled(!shortcutState.canZoomActivePage)
+
+                    Button("缩小") {
+                        shortcutState.adjustZoom(delta: -0.1)
+                    }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(!shortcutState.canZoomActivePage)
+
+                    Button("实际大小") {
+                        shortcutState.resetZoom()
+                    }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(!shortcutState.canZoomActivePage)
+
+                    Divider()
+
+                    Button(shortcutState.isWebFullscreen ? "退出网页全屏" : "网页全屏") {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            shortcutState.toggleWebFullscreen()
+                        }
+                    }
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .disabled(!shortcutState.canToggleWebFullscreen)
+                }
+            }
     }
 }

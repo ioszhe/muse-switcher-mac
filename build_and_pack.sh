@@ -7,7 +7,7 @@ APP_PATH="$SCRIPT_DIR/$APP_NAME"
 SRC_DIR="$SCRIPT_DIR/src"
 RES_DIR="$APP_PATH/Contents/Resources"
 OUT_ZIP="${1:-$HOME/Downloads/上号器2.0-Mac.zip}"
-ARCH="${ARCH:-x86_64}"
+ARCH="${ARCH:-universal}"
 
 PY_FILES=(backend.py cookie_export.py ego_bridge.py quota.py store.py)
 
@@ -18,13 +18,31 @@ for f in "${PY_FILES[@]}"; do
 done
 
 echo "[2/4] 编译 SwiftUI 前端 ($ARCH)..."
-swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" \
-  "$SRC_DIR/main.swift" \
-  "$SRC_DIR/IsolatedWebView.swift" \
-  "$SRC_DIR/WebDavSync.swift" \
-  "$SRC_DIR/MacUpdater.swift" \
-  -lz \
-  -o "$APP_PATH/Contents/MacOS/launcher"
+compile_arch() {
+  local target_arch="$1"
+  local out_bin="$2"
+  swiftc -O -parse-as-library -target "${target_arch}-apple-macos14.0" \
+    "$SRC_DIR/main.swift" \
+    "$SRC_DIR/IsolatedWebView.swift" \
+    "$SRC_DIR/WebDavSync.swift" \
+    "$SRC_DIR/MacUpdater.swift" \
+    -lz \
+    -o "$out_bin"
+}
+
+if [ "$ARCH" = "universal" ]; then
+  BIN_ARM="/tmp/muse_launcher_arm64_$$"
+  BIN_X64="/tmp/muse_launcher_x86_64_$$"
+  trap 'rm -f "$BIN_ARM" "$BIN_X64"' EXIT
+  compile_arch "arm64" "$BIN_ARM"
+  compile_arch "x86_64" "$BIN_X64"
+  lipo -create -output "$APP_PATH/Contents/MacOS/launcher" "$BIN_ARM" "$BIN_X64"
+  chmod 755 "$APP_PATH/Contents/MacOS/launcher"
+  rm -f "$BIN_ARM" "$BIN_X64"
+else
+  compile_arch "$ARCH" "$APP_PATH/Contents/MacOS/launcher"
+  chmod 755 "$APP_PATH/Contents/MacOS/launcher"
+fi
 
 echo "[3/4] 打包 $OUT_ZIP ..."
 rm -f "$OUT_ZIP"

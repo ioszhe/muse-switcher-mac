@@ -370,11 +370,33 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 }
 
 final class DownloadableWKWebView: WKWebView {
+    static let contextLinkHandlerName = "museContextLink"
+    static let contextLinkScript = #"""
+(function() {
+  if (window.__museContextLinkInstalled) return;
+  window.__museContextLinkInstalled = true;
+  document.addEventListener('contextmenu', function(e) {
+    var href = '';
+    try {
+      var target = e.target;
+      var a = target && target.closest ? target.closest('a[href]') : null;
+      if (a && a.href) href = String(a.href);
+    } catch (_) {}
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.museContextLink) {
+        window.webkit.messageHandlers.museContextLink.postMessage(href);
+      }
+    } catch (_) {}
+  }, true);
+})();
+"""#
+
     weak var downloadManager: WebDownloadManager?
+    weak var ownerSession: BrowserSession?
+    var lastContextLinkURL: String = ""
 
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
-        guard let dm = downloadManager else { return }
         let isMediaMenu = menu.items.contains { item in
             let id = item.identifier?.rawValue.lowercased() ?? ""
             let title = item.title.lowercased()
@@ -382,17 +404,98 @@ final class DownloadableWKWebView: WKWebView {
                 || title.contains("视频") || title.contains("video")
                 || title.contains("画中画") || title.contains("picture in picture")
         }
-        if isMediaMenu {
+        if isMediaMenu, downloadManager != nil {
             menu.addItem(.separator())
             let item = NSMenuItem(title: "保存视频…", action: #selector(saveContextVideo(_:)), keyEquivalent: "")
             item.target = self
             menu.addItem(item)
-            _ = dm
+        }
+
+        let link = lastContextLinkURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isHTTPLink = link.lowercased().hasPrefix("http://") || link.lowercased().hasPrefix("https://")
+        let pageURL = self.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isHTTPPage = pageURL.lowercased().hasPrefix("http://") || pageURL.lowercased().hasPrefix("https://")
+
+        var addedCustomItem = false
+        func ensureSeparator() {
+            if !addedCustomItem {
+                menu.addItem(.separator())
+                addedCustomItem = true
+            }
+        }
+
+        if isHTTPLink {
+            if ownerSession != nil {
+                ensureSeparator()
+                let openTabItem = NSMenuItem(title: "在新标签页中打开链接", action: #selector(openContextLinkInNewTab(_:)), keyEquivalent: "")
+                openTabItem.target = self
+                openTabItem.representedObject = link
+                menu.addItem(openTabItem)
+            }
+
+            ensureSeparator()
+            let openSysLinkItem = NSMenuItem(title: "在系统浏览器中打开链接", action: #selector(openContextURLInSystemBrowser(_:)), keyEquivalent: "")
+            openSysLinkItem.target = self
+            openSysLinkItem.representedObject = link
+            menu.addItem(openSysLinkItem)
+
+            if ownerSession != nil {
+                ensureSeparator()
+                let askMuseLinkItem = NSMenuItem(title: "复制链接并问 Muse", action: #selector(askMuseWithContextLink(_:)), keyEquivalent: "")
+                askMuseLinkItem.target = self
+                askMuseLinkItem.representedObject = link
+                menu.addItem(askMuseLinkItem)
+            }
+        } else if isHTTPPage {
+            ensureSeparator()
+            let openSysPageItem = NSMenuItem(title: "在系统浏览器中打开当前页", action: #selector(openContextURLInSystemBrowser(_:)), keyEquivalent: "")
+            openSysPageItem.target = self
+            openSysPageItem.representedObject = pageURL
+            menu.addItem(openSysPageItem)
+
+            if let session = ownerSession, self !== session.museSidebarWebView {
+                let askMusePageItem = NSMenuItem(title: "复制当前页链接并问 Muse", action: #selector(askMuseWithContextLink(_:)), keyEquivalent: "")
+                askMusePageItem.target = self
+                askMusePageItem.representedObject = pageURL
+                menu.addItem(askMusePageItem)
+            }
         }
     }
 
     @objc private func saveContextVideo(_ sender: Any?) {
         downloadManager?.downloadContextVideo(from: self)
+    }
+
+    @objc private func openContextLinkInNewTab(_ sender: NSMenuItem) {
+        guard let urlStr = sender.representedObject as? String, !urlStr.isEmpty else { return }
+        ownerSession?.newTab(url: urlStr, focusAddressBar: false)
+    }
+
+    @objc private func openContextURLInSystemBrowser(_ sender: NSMenuItem) {
+        guard let urlStr = sender.representedObject as? String,
+              let url = URL(string: urlStr),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
+        NSWorkspace.shared.open(url)
+        ownerSession?.onStatus?("已在系统浏览器中打开")
+    }
+
+    @objc private func askMuseWithContextLink(_ sender: NSMenuItem) {
+        guard let urlStr = sender.representedObject as? String, !urlStr.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(urlStr, forType: .string)
+        ownerSession?.openMuseSidebar()
+        ownerSession?.onStatus?("已复制链接并打开 Muse 侧边栏")
+    }
+}
+
+final class ContextLinkMessageHandler: NSObject, WKScriptMessageHandler {
+    static let shared = ContextLinkMessageHandler()
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == DownloadableWKWebView.contextLinkHandlerName,
+              let wv = message.webView as? DownloadableWKWebView else { return }
+        wv.lastContextLinkURL = (message.body as? String) ?? ""
     }
 }
 
@@ -931,8 +1034,268 @@ final class WebDownloadManager: NSObject, WKDownloadDelegate, WKScriptMessageHan
     }
 }
 
+// MARK: - 内置页快捷键与网页全屏状态协调器（主窗口 + 隔离弹窗共用）
+final class BuiltInShortcutState: ObservableObject {
+    static let shared = BuiltInShortcutState()
+
+    @Published var isWebFullscreen = false
+    @Published var activeSessionKey: String?
+    @Published var isPopupFocused = false
+
+    var onStatus: ((String) -> Void)?
+    private var escMonitor: Any?
+
+    var hasActiveSession: Bool {
+        guard let key = activeSessionKey else { return false }
+        return BrowserPool.shared.session(for: key) != nil
+    }
+
+    var canReloadActivePage: Bool {
+        isPopupFocused || hasActiveSession
+    }
+
+    var canNewTab: Bool {
+        !isPopupFocused && hasActiveSession
+    }
+
+    var canControlMainSession: Bool {
+        !isPopupFocused && hasActiveSession
+    }
+
+    var canZoomActivePage: Bool {
+        isPopupFocused || hasActiveSession
+    }
+
+    var canToggleWebFullscreen: Bool {
+        !isPopupFocused && (hasActiveSession || isWebFullscreen)
+    }
+
+    func syncActiveSession(_ key: String?) {
+        activeSessionKey = key
+        if key == nil || BrowserPool.shared.session(for: key) == nil {
+            if isWebFullscreen {
+                isWebFullscreen = false
+            }
+        }
+    }
+
+    func syncPopupFocus() {
+        isPopupFocused = (PopupWindowController.activeController() != nil)
+    }
+
+    func reloadActivePage(force: Bool = false) {
+        if let popup = PopupWindowController.activeController() {
+            popup.reload(force: force)
+            return
+        }
+        guard let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return }
+        session.reload(force: force)
+        onStatus?(force ? "正在强制刷新页面..." : "正在刷新页面...")
+    }
+
+    func toggleWebFullscreen() {
+        guard !isPopupFocused else { return }
+        if isWebFullscreen {
+            isWebFullscreen = false
+        } else if hasActiveSession {
+            isWebFullscreen = true
+        }
+    }
+
+    func newTabInActiveSession() {
+        guard !isPopupFocused,
+              let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return }
+        session.newTab(focusAddressBar: true)
+        onStatus?("已新建标签页")
+    }
+
+    func focusAddressBarInActiveSession() {
+        guard !isPopupFocused,
+              let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return }
+        session.requestFocusAddressBar()
+    }
+
+    func toggleFindBarInActiveSession() {
+        guard !isPopupFocused,
+              let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return }
+        session.openFindBar()
+    }
+
+    func adjustZoom(delta: CGFloat) {
+        if let popup = PopupWindowController.activeController() {
+            let next = min(max(((popup.webView.pageZoom + delta) * 10).rounded() / 10, 0.5), 2.5)
+            popup.webView.pageZoom = next
+            return
+        }
+        guard let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return }
+        let targetWV = session.utilityTargetWebView()
+        let next = min(max(((targetWV.pageZoom + delta) * 10).rounded() / 10, 0.5), 2.5)
+        targetWV.pageZoom = next
+        onStatus?("缩放 \(Int((next * 100).rounded()))%")
+    }
+
+    func resetZoom() {
+        if let popup = PopupWindowController.activeController() {
+            popup.webView.pageZoom = 1.0
+            return
+        }
+        guard let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return }
+        session.utilityTargetWebView().pageZoom = 1.0
+        onStatus?("缩放 100%")
+    }
+
+    func switchTabRelative(step: Int) {
+        guard !isPopupFocused,
+              let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key),
+              session.tabs.count > 1 else { return }
+        guard let idx = session.tabs.firstIndex(where: { $0.id == session.activeTabID }) else { return }
+        let count = session.tabs.count
+        let nextIdx = ((idx + step) % count + count) % count
+        session.selectTab(session.tabs[nextIdx].id)
+    }
+
+    func selectTabByShortcutDigit(_ digit: Int) {
+        guard !isPopupFocused,
+              let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key),
+              !session.tabs.isEmpty else { return }
+        let targetIdx = (digit == 9) ? (session.tabs.count - 1) : (digit - 1)
+        guard targetIdx >= 0 && targetIdx < session.tabs.count else { return }
+        session.selectTab(session.tabs[targetIdx].id)
+    }
+
+    func startEscMonitor() {
+        guard escMonitor == nil else { return }
+        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self else { return event }
+            guard let win = event.window, win === NSApp.keyWindow else { return event }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            // ⌘W：弹窗聚焦关弹窗；主窗口多 Tab 时关当前 Tab；其余放行系统关闭窗口
+            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
+                guard win.attachedSheet == nil else { return event }
+                if let popup = PopupWindowController.controller(for: win) {
+                    DispatchQueue.main.async { popup.close() }
+                    return nil
+                }
+                if let key = self.activeSessionKey,
+                   let session = BrowserPool.shared.session(for: key),
+                   session.tabs.count > 1 {
+                    DispatchQueue.main.async {
+                        session.closeTab(session.activeTabID)
+                    }
+                    return nil
+                }
+                return event
+            }
+
+            // ⌃Tab / ⌃⇧Tab：循环切换 Tab
+            if event.keyCode == 48,
+               mods.contains(.control),
+               !mods.contains(.command),
+               !mods.contains(.option),
+               win.attachedSheet == nil,
+               PopupWindowController.controller(for: win) == nil {
+                if let key = self.activeSessionKey,
+                   let session = BrowserPool.shared.session(for: key),
+                   session.tabs.count > 1 {
+                    let step = mods.contains(.shift) ? -1 : 1
+                    DispatchQueue.main.async {
+                        self.switchTabRelative(step: step)
+                    }
+                    return nil
+                }
+            }
+
+            // ⌘1~⌘9：按索引切换 Tab（不在文本框编辑时）
+            if mods == .command,
+               win.attachedSheet == nil,
+               PopupWindowController.controller(for: win) == nil,
+               !(win.firstResponder is NSText),
+               let ch = event.charactersIgnoringModifiers,
+               ch.count == 1,
+               let digit = Int(ch),
+               (1...9).contains(digit) {
+                if self.hasActiveSession {
+                    DispatchQueue.main.async {
+                        self.selectTabByShortcutDigit(digit)
+                    }
+                    return nil
+                }
+            }
+
+            // ⌘⇧=（主键盘 ⌘+）放大页面
+            if mods == [.command, .shift],
+               win.attachedSheet == nil,
+               (event.charactersIgnoringModifiers == "+" || event.charactersIgnoringModifiers == "=") {
+                if self.canZoomActivePage {
+                    DispatchQueue.main.async {
+                        self.adjustZoom(delta: 0.1)
+                    }
+                    return nil
+                }
+            }
+
+            // Esc：优先关闭查找条，其次退出网页全屏
+            guard event.keyCode == 53, mods.isEmpty else { return event }
+            guard win.attachedSheet == nil else { return event }
+            guard PopupWindowController.controller(for: win) == nil else { return event }
+
+            if let key = self.activeSessionKey,
+               let session = BrowserPool.shared.session(for: key),
+               session.isFindBarVisible {
+                DispatchQueue.main.async {
+                    session.closeFindBar()
+                }
+                return nil
+            }
+
+            guard self.isWebFullscreen else { return event }
+            if win.firstResponder is NSText {
+                return event
+            }
+            if let key = self.activeSessionKey,
+               let session = BrowserPool.shared.session(for: key),
+               session.webView.fullscreenState != .notInFullscreen {
+                return event
+            }
+            DispatchQueue.main.async {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    self.isWebFullscreen = false
+                }
+            }
+            return nil
+        }
+    }
+
+    func stopEscMonitor() {
+        if let m = escMonitor {
+            NSEvent.removeMonitor(m)
+            escMonitor = nil
+        }
+    }
+}
+
 // MARK: - 独立弹窗窗口（保留隔离 dataStore / window.opener，不刷新主网页）
 final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+    private static let windowRegistry = NSMapTable<NSWindow, PopupWindowController>.weakToWeakObjects()
+
+    static func controller(for window: NSWindow?) -> PopupWindowController? {
+        guard let window = window else { return nil }
+        return windowRegistry.object(forKey: window)
+    }
+
+    static func activeController() -> PopupWindowController? {
+        controller(for: NSApp.keyWindow)
+    }
+
     let id = UUID()
     let webView: WKWebView
     let accountLabel: String
@@ -1023,8 +1386,10 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
             win.center()
         }
         self.window = win
+        Self.windowRegistry.setObject(self, forKey: win)
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        BuiltInShortcutState.shared.syncPopupFocus()
     }
 
     func navigate(_ input: String) {
@@ -1040,9 +1405,14 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         webView.load(URLRequest(url: url))
     }
 
-    func reload() {
+    func reload(force: Bool = false) {
         if webView.url != nil {
-            webView.reload()
+            BrowserSession.log("\(accountLabel): popup reload(force=\(force)) \(webView.url?.absoluteString ?? "")")
+            if force {
+                webView.reloadFromOrigin()
+            } else {
+                webView.reload()
+            }
         } else if !currentURL.isEmpty {
             navigate(currentURL)
         }
@@ -1122,6 +1492,16 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         window?.close()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        BuiltInShortcutState.shared.syncPopupFocus()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        DispatchQueue.main.async {
+            BuiltInShortcutState.shared.syncPopupFocus()
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         urlObservation?.invalidate()
         titleObservation?.invalidate()
@@ -1131,9 +1511,16 @@ final class PopupWindowController: NSObject, ObservableObject, NSWindowDelegate,
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         ownerSession?.autoPersistCookiesOnly()
+        let oldWindow = window
         let callback = onClose
         onClose = nil
         window = nil
+        if let w = oldWindow {
+            Self.windowRegistry.removeObject(forKey: w)
+        }
+        DispatchQueue.main.async {
+            BuiltInShortcutState.shared.syncPopupFocus()
+        }
         callback?(id)
     }
 }
@@ -1223,7 +1610,7 @@ private struct PopupContentView: View {
                     Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
-                .help("刷新")
+                .help("刷新（⌘R，强制刷新 ⌘⇧R）")
 
                 Button("关闭") { controller.close() }
                     .font(.system(size: 10.5, weight: .medium))
@@ -1251,7 +1638,111 @@ private struct PopupContentView: View {
     }
 }
 
-// MARK: - 单账号隔离会话：按账号 UUID 持久化 WKWebsiteDataStore + 自动落盘
+// MARK: - 单账号隔离会话内的单个标签页
+final class BrowserTab: ObservableObject, Identifiable {
+    let id = UUID()
+    let webView: WKWebView
+
+    @Published var title: String
+    @Published var currentURL: String = ""
+    @Published var canGoBack: Bool = false
+    @Published var canGoForward: Bool = false
+    @Published var isLoading: Bool = false
+    @Published var isNewTabPage: Bool
+
+    var onStateChange: (() -> Void)?
+
+    private var urlObservation: NSKeyValueObservation?
+    private var titleObservation: NSKeyValueObservation?
+    private var backObservation: NSKeyValueObservation?
+    private var forwardObservation: NSKeyValueObservation?
+    private var loadingObservation: NSKeyValueObservation?
+
+    init(webView: WKWebView, isNewTabPage: Bool = false, initialTitle: String = "新标签页") {
+        self.webView = webView
+        self.isNewTabPage = isNewTabPage
+        self.title = initialTitle
+
+        urlObservation = webView.observe(\.url, options: [.initial, .new]) { [weak self] w, _ in
+            let str = w.url?.absoluteString ?? ""
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if self.currentURL != str {
+                    self.currentURL = str
+                }
+                if let scheme = w.url?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    self.isNewTabPage = false
+                }
+                self.onStateChange?()
+            }
+        }
+        titleObservation = webView.observe(\.title, options: [.initial, .new]) { [weak self] w, _ in
+            let t = (w.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if !t.isEmpty {
+                    self.title = t
+                } else if self.isNewTabPage {
+                    self.title = "新标签页"
+                } else if let host = w.url?.host, !host.isEmpty {
+                    self.title = host
+                }
+            }
+        }
+        backObservation = webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] w, _ in
+            let v = w.canGoBack
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.canGoBack = v
+                self.onStateChange?()
+            }
+        }
+        forwardObservation = webView.observe(\.canGoForward, options: [.initial, .new]) { [weak self] w, _ in
+            let v = w.canGoForward
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.canGoForward = v
+                self.onStateChange?()
+            }
+        }
+        loadingObservation = webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] w, _ in
+            let v = w.isLoading
+            DispatchQueue.main.async {
+                self?.isLoading = v
+            }
+        }
+    }
+
+    var displayTitle: String {
+        if isNewTabPage { return "新标签页" }
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        if let u = URL(string: currentURL), let h = u.host, !h.isEmpty { return h }
+        return isLoading ? "加载中…" : "新标签页"
+    }
+
+    func stop() {
+        onStateChange = nil
+        urlObservation?.invalidate()
+        titleObservation?.invalidate()
+        backObservation?.invalidate()
+        forwardObservation?.invalidate()
+        loadingObservation?.invalidate()
+        urlObservation = nil
+        titleObservation = nil
+        backObservation = nil
+        forwardObservation = nil
+        loadingObservation = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebDownloadManager.handlerName)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: DownloadableWKWebView.contextLinkHandlerName)
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.stopLoading()
+        webView.removeFromSuperview()
+    }
+}
+
+// MARK: - 单账号隔离会话：按账号 UUID 持久化 WKWebsiteDataStore + 自动落盘 + 多标签页
 final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     static let safariDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
@@ -1263,14 +1754,25 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     private let dataStore: WKWebsiteDataStore
     private let storeID: UUID
     private var loginCheckWork: DispatchWorkItem?
-    private var urlObservation: NSKeyValueObservation?
-    private var backObservation: NSKeyValueObservation?
-    private var forwardObservation: NSKeyValueObservation?
     private var popups: [UUID: PopupWindowController] = [:]
+    private weak var primaryTab: BrowserTab?
+    private(set) var museSidebarWebView: WKWebView?
+    private var museSidebarLoadingObs: NSKeyValueObservation?
+    private var isRestoringTabs = false
 
+    @Published private(set) var tabs: [BrowserTab] = []
+    @Published var activeTabID: UUID = UUID()
+    @Published var focusURLRequestID: Int = 0
     @Published var currentURL: String = ""
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
+    @Published var isMuseSidebarOpen: Bool = false
+    @Published var isMuseSidebarLoading: Bool = false
+    @Published var isFindBarVisible: Bool = false
+    @Published var findQuery: String = ""
+    @Published var findMatchCase: Bool = false
+    @Published var findStatusText: String = ""
+    @Published var focusFindRequestID: Int = 0
 
     var onLoginChecked: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
@@ -1279,7 +1781,25 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     lazy var downloadManager = WebDownloadManager(ownerSession: self)
 
-    private(set) lazy var webView: WKWebView = {
+    var activeTab: BrowserTab {
+        if let found = tabs.first(where: { $0.id == activeTabID }) {
+            return found
+        }
+        if let first = tabs.first {
+            return first
+        }
+        let created = createTab(isNewTabPage: isBlank || defaultURL.isEmpty)
+        tabs = [created]
+        primaryTab = created
+        activeTabID = created.id
+        return created
+    }
+
+    var webView: WKWebView {
+        activeTab.webView
+    }
+
+    private func makeConfiguredWebView() -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = dataStore
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
@@ -1289,6 +1809,12 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             forMainFrameOnly: false
         ))
         cfg.userContentController.add(WeakScriptMessageHandler(downloadManager), name: WebDownloadManager.handlerName)
+        cfg.userContentController.addUserScript(WKUserScript(
+            source: DownloadableWKWebView.contextLinkScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        cfg.userContentController.add(ContextLinkMessageHandler.shared, name: DownloadableWKWebView.contextLinkHandlerName)
         if site == "muse" {
             let saved = try? String(contentsOfFile: AppPaths.webDataDir(email)
                 .appendingPathComponent("localStorage.json").path, encoding: .utf8)
@@ -1308,26 +1834,270 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             wv.customUserAgent = Self.safariDesktopUA
         }
         wv.downloadManager = downloadManager
+        wv.ownerSession = self
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.autoresizingMask = [.width, .height]
-        urlObservation = wv.observe(\.url, options: [.initial, .new]) { [weak self] w, _ in
-            let str = w.url?.absoluteString ?? ""
+        return wv
+    }
+
+    private func createTab(isNewTabPage: Bool) -> BrowserTab {
+        let wv = makeConfiguredWebView()
+        let tab = BrowserTab(
+            webView: wv,
+            isNewTabPage: isNewTabPage,
+            initialTitle: isNewTabPage ? "新标签页" : (site == "muse" ? "Muse" : (site == "google" ? "Google" : "新标签页"))
+        )
+        tab.onStateChange = { [weak self, weak tab] in
+            guard let self = self, let tab = tab, tab.id == self.activeTabID else { return }
+            self.syncToolbarFromActiveTab(tab)
+        }
+        return tab
+    }
+
+    private func syncToolbarFromActiveTab(_ tab: BrowserTab) {
+        if currentURL != tab.currentURL {
+            currentURL = tab.currentURL
+        }
+        if canGoBack != tab.canGoBack {
+            canGoBack = tab.canGoBack
+        }
+        if canGoForward != tab.canGoForward {
+            canGoForward = tab.canGoForward
+        }
+    }
+
+    @discardableResult
+    func newTab(url: String? = nil, focusAddressBar: Bool = true) -> BrowserTab {
+        let target = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tab = createTab(isNewTabPage: target.isEmpty)
+        tabs.append(tab)
+        activeTabID = tab.id
+        syncToolbarFromActiveTab(tab)
+        if !target.isEmpty {
+            _ = navigate(target, in: tab)
+        } else if focusAddressBar {
+            focusURLRequestID += 1
+        }
+        if !isRestoringTabs {
+            saveTabsState()
+        }
+        Self.log("\(email): newTab id=\(tab.id.uuidString.prefix(8)) total=\(tabs.count) url=\(target)")
+        return tab
+    }
+
+    func selectTab(_ id: UUID) {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return }
+        activeTabID = tab.id
+        syncToolbarFromActiveTab(tab)
+        if !isRestoringTabs {
+            saveTabsState()
+        }
+    }
+
+    func closeTab(_ id: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if tabs.count <= 1 {
+            let old = tabs[idx]
+            if old.isNewTabPage && old.currentURL.isEmpty { return }
+            let replacement = createTab(isNewTabPage: true)
+            tabs = [replacement]
+            primaryTab = replacement
+            activeTabID = replacement.id
+            syncToolbarFromActiveTab(replacement)
+            focusURLRequestID += 1
+            old.stop()
+            saveTabsState()
+            Self.log("\(email): reset last tab to new tab page")
+            return
+        }
+        let removed = tabs.remove(at: idx)
+        if primaryTab?.id == removed.id {
+            primaryTab = tabs.first
+        }
+        if activeTabID == removed.id {
+            let nextIdx = min(idx, tabs.count - 1)
+            let nextTab = tabs[nextIdx]
+            activeTabID = nextTab.id
+            syncToolbarFromActiveTab(nextTab)
+        }
+        removed.stop()
+        saveTabsState()
+        Self.log("\(email): closeTab id=\(id.uuidString.prefix(8)) remaining=\(tabs.count)")
+    }
+
+    func requestFocusAddressBar() {
+        focusURLRequestID += 1
+    }
+
+    func utilityTargetWebView() -> WKWebView {
+        if let sideWV = museSidebarWebView,
+           let responder = NSApp.keyWindow?.firstResponder as? NSView,
+           responder === sideWV || responder.isDescendant(of: sideWV) {
+            return sideWV
+        }
+        return activeTab.webView
+    }
+
+    func openFindBar() {
+        isFindBarVisible = true
+        focusFindRequestID += 1
+    }
+
+    func closeFindBar() {
+        isFindBarVisible = false
+        findStatusText = ""
+    }
+
+    func performFind(backwards: Bool = false) {
+        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            findStatusText = ""
+            return
+        }
+        let config = WKFindConfiguration()
+        config.backwards = backwards
+        config.caseSensitive = findMatchCase
+        config.wraps = true
+        activeTab.webView.find(q, configuration: config) { [weak self] result in
             DispatchQueue.main.async {
-                guard let self = self, self.currentURL != str else { return }
-                self.currentURL = str
+                self?.findStatusText = result.matchFound ? "" : "无匹配"
             }
         }
-        backObservation = wv.observe(\.canGoBack, options: [.initial, .new]) { [weak self] w, _ in
-            let v = w.canGoBack
-            DispatchQueue.main.async { self?.canGoBack = v }
+    }
+
+    private struct PersistedTabs: Codable {
+        let activeIndex: Int
+        let urls: [String]
+    }
+
+    private func tabsStateURL() -> URL {
+        AppPaths.webDataDir(email).appendingPathComponent("tabs.json")
+    }
+
+    func saveTabsState() {
+        guard !isBlank, !isRestoringTabs else { return }
+        var urls: [String] = []
+        var activeIdx = 0
+        for tab in tabs {
+            let raw = (tab.webView.url?.absoluteString ?? tab.currentURL).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = raw.lowercased()
+            guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { continue }
+            if tab.id == activeTabID {
+                activeIdx = urls.count
+            }
+            urls.append(raw)
         }
-        forwardObservation = wv.observe(\.canGoForward, options: [.initial, .new]) { [weak self] w, _ in
-            let v = w.canGoForward
-            DispatchQueue.main.async { self?.canGoForward = v }
+        let fileURL = tabsStateURL()
+        guard !urls.isEmpty else {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+        let payload = PersistedTabs(activeIndex: min(activeIdx, max(0, urls.count - 1)), urls: urls)
+        if let data = try? JSONEncoder().encode(payload) {
+            try? FileManager.default.createDirectory(at: AppPaths.webDataDir(email), withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    @discardableResult
+    func restoreTabsStateIfAvailable() -> Bool {
+        guard !isBlank else { return false }
+        let fileURL = tabsStateURL()
+        guard let data = try? Data(contentsOf: fileURL),
+              let payload = try? JSONDecoder().decode(PersistedTabs.self, from: data) else {
+            return false
+        }
+        let validURLs = payload.urls
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { u in
+                let lower = u.lowercased()
+                return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            }
+        guard !validURLs.isEmpty else { return false }
+        isRestoringTabs = true
+        let first = primaryTab ?? activeTab
+        _ = navigate(validURLs[0], in: first)
+        for u in validURLs.dropFirst() {
+            _ = newTab(url: u, focusAddressBar: false)
+        }
+        let targetIdx = min(max(0, payload.activeIndex), tabs.count - 1)
+        if targetIdx >= 0 && targetIdx < tabs.count {
+            selectTab(tabs[targetIdx].id)
+        }
+        isRestoringTabs = false
+        Self.log("\(email): restored \(validURLs.count) tabs (activeIndex=\(targetIdx))")
+        return true
+    }
+
+    func ensureMuseSidebarWebView() -> WKWebView {
+        if let existing = museSidebarWebView {
+            return existing
+        }
+        let wv = makeConfiguredWebView()
+        museSidebarWebView = wv
+        museSidebarLoadingObs = wv.observe(\.isLoading, options: [.initial, .new]) { [weak self] w, _ in
+            let loading = w.isLoading
+            DispatchQueue.main.async {
+                self?.isMuseSidebarLoading = loading
+            }
+        }
+        if let url = URL(string: "https://muse.ai/") {
+            Self.log("\(email): load muse sidebar \(url.absoluteString)")
+            wv.load(URLRequest(url: url))
         }
         return wv
-    }()
+    }
+
+    func openMuseSidebar() {
+        _ = ensureMuseSidebarWebView()
+        isMuseSidebarOpen = true
+    }
+
+    func toggleMuseSidebar() {
+        let next = !isMuseSidebarOpen
+        if next {
+            _ = ensureMuseSidebarWebView()
+        }
+        isMuseSidebarOpen = next
+    }
+
+    func expandMuseSidebarToMainTab() {
+        let raw = (museSidebarWebView?.url?.absoluteString ?? "https://muse.ai/").trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = raw.isEmpty ? "https://muse.ai/" : raw
+        let normalized = target.hasSuffix("/") ? String(target.dropLast()) : target
+        if let existing = tabs.first(where: {
+            let u = ($0.webView.url?.absoluteString ?? $0.currentURL).trimmingCharacters(in: .whitespacesAndNewlines)
+            let normU = u.hasSuffix("/") ? String(u.dropLast()) : u
+            return !normU.isEmpty && normU == normalized
+        }) {
+            selectTab(existing.id)
+        } else {
+            _ = newTab(url: target, focusAddressBar: false)
+        }
+        isMuseSidebarOpen = false
+        onStatus?("已在主标签页打开 Muse")
+    }
+
+    func goHomeMuseSidebar() {
+        let wv = ensureMuseSidebarWebView()
+        if let url = URL(string: "https://muse.ai/") {
+            Self.log("\(email): muse sidebar home \(url.absoluteString)")
+            wv.load(URLRequest(url: url))
+        }
+    }
+
+    func reloadMuseSidebar() {
+        guard let wv = museSidebarWebView else {
+            _ = ensureMuseSidebarWebView()
+            return
+        }
+        if wv.url != nil {
+            wv.reload()
+        } else {
+            goHomeMuseSidebar()
+        }
+    }
 
     // email -> 稳定 UUID，保证同一账号对应同一个持久化 WebKit 数据存储
     static func identifier(for email: String) -> UUID {
@@ -1359,6 +2129,10 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         self.storeID = isBlank ? UUID() : Self.identifier(for: email)
         self.dataStore = WKWebsiteDataStore(forIdentifier: self.storeID)
         super.init()
+        let firstTab = createTab(isNewTabPage: isBlank || self.defaultURL.isEmpty)
+        self.tabs = [firstTab]
+        self.primaryTab = firstTab
+        self.activeTabID = firstTab.id
     }
 
     func inject(_ cookies: [IsolatedCookie], completion: @escaping () -> Void) {
@@ -1429,24 +2203,31 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     func loadMuse() {
         guard let url = URL(string: "https://muse.ai/") else { return }
-        currentURL = url.absoluteString
+        let tab = primaryTab ?? activeTab
+        tab.isNewTabPage = false
+        tab.currentURL = url.absoluteString
+        if tab.id == activeTabID {
+            currentURL = url.absoluteString
+        }
         Self.log("\(email): load \(url.absoluteString)")
-        webView.load(URLRequest(url: url))
+        tab.webView.load(URLRequest(url: url))
     }
 
     func loadDefault() {
         let target = defaultURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tab = primaryTab ?? activeTab
         guard !target.isEmpty else {
+            tab.isNewTabPage = true
             Self.log("\(email): no defaultURL for site=\(site), stay blank")
             return
         }
-        if !navigate(target) && site == "muse" {
+        if !navigate(target, in: tab) && site == "muse" {
             loadMuse()
         }
     }
 
     @discardableResult
-    func navigate(_ input: String) -> Bool {
+    func navigate(_ input: String, in targetTab: BrowserTab? = nil) -> Bool {
         var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
         if !text.contains("://") { text = "https://" + text }
@@ -1458,29 +2239,44 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             onError?("无效地址: \(input)")
             return false
         }
-        currentURL = url.absoluteString
-        Self.log("\(email): navigate \(url.absoluteString)")
-        webView.load(URLRequest(url: url))
+        let tab = targetTab ?? activeTab
+        tab.isNewTabPage = false
+        tab.currentURL = url.absoluteString
+        if tab.id == activeTabID {
+            currentURL = url.absoluteString
+        }
+        Self.log("\(email): navigate \(url.absoluteString) (tab=\(tab.id.uuidString.prefix(8)))")
+        tab.webView.load(URLRequest(url: url))
         return true
     }
 
-    func reload() {
-        if webView.url != nil {
-            Self.log("\(email): reload \(webView.url?.absoluteString ?? "")")
-            webView.reload()
-        } else if !currentURL.isEmpty {
-            _ = navigate(currentURL)
+    func reload(force: Bool = false) {
+        let tab = activeTab
+        if tab.isNewTabPage && tab.webView.url == nil {
+            return
+        }
+        if tab.webView.url != nil {
+            Self.log("\(email): reload(force=\(force)) \(tab.webView.url?.absoluteString ?? "") (tab=\(tab.id.uuidString.prefix(8)))")
+            if force {
+                tab.webView.reloadFromOrigin()
+            } else {
+                tab.webView.reload()
+            }
+        } else if !tab.currentURL.isEmpty {
+            _ = navigate(tab.currentURL, in: tab)
         } else if !isBlank {
             loadDefault()
         }
     }
 
     func goBack() {
-        if webView.canGoBack { webView.goBack() }
+        let tab = activeTab
+        if tab.webView.canGoBack { tab.webView.goBack() }
     }
 
     func goForward() {
-        if webView.canGoForward { webView.goForward() }
+        let tab = activeTab
+        if tab.webView.canGoForward { tab.webView.goForward() }
     }
 
     // 首次（store 无登录 cookie）从 txt 引导注入；之后直接用持久化 store，避免旧 txt 覆盖新登录态
@@ -1579,17 +2375,36 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         }
     }
 
+    private func museWebView(preferring target: WKWebView? = nil) -> WKWebView? {
+        if let target = target,
+           let host = target.url?.host?.lowercased(),
+           host.contains("muse.ai") {
+            return target
+        }
+        if let host = activeTab.webView.url?.host?.lowercased(), host.contains("muse.ai") {
+            return activeTab.webView
+        }
+        if let tabWV = tabs.first(where: { ($0.webView.url?.host?.lowercased() ?? "").contains("muse.ai") })?.webView {
+            return tabWV
+        }
+        if let sideWV = museSidebarWebView,
+           let host = sideWV.url?.host?.lowercased(),
+           host.contains("muse.ai") {
+            return sideWV
+        }
+        return nil
+    }
+
     // 自动持久化：实时 cookie 写回 txt + 仅在 muse.ai 域名下把 localStorage 写回 data/webdata/<账号>/
-    func autoPersist(completion: (() -> Void)? = nil) {
+    func autoPersist(from preferredWebView: WKWebView? = nil, completion: (() -> Void)? = nil) {
         guard !isBlank else { completion?(); return }
         autoPersistCookiesOnly { [weak self] in
             guard let self = self else { completion?(); return }
-            let host = self.webView.url?.host?.lowercased() ?? ""
-            guard host.contains("muse.ai") else {
+            guard let museWV = self.museWebView(preferring: preferredWebView) else {
                 completion?()
                 return
             }
-            self.webView.evaluateJavaScript("JSON.stringify(Object.fromEntries(Object.entries(localStorage)))") { res, _ in
+            museWV.evaluateJavaScript("JSON.stringify(Object.fromEntries(Object.entries(localStorage)))") { res, _ in
                 if let json = res as? String, !json.isEmpty, json != "{}" {
                     let dir = AppPaths.webDataDir(self.email)
                     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1617,12 +2432,11 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     }
 
     func captureLocalStorageIfMuse(completion: @escaping (String?) -> Void) {
-        let host = webView.url?.host?.lowercased() ?? ""
-        guard host.contains("muse.ai") else {
+        guard let museWV = museWebView() else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
-        webView.evaluateJavaScript("JSON.stringify(Object.fromEntries(Object.entries(localStorage)))") { res, _ in
+        museWV.evaluateJavaScript("JSON.stringify(Object.fromEntries(Object.entries(localStorage)))") { res, _ in
             let valid: String?
             if let json = res as? String, !json.isEmpty, json != "{}" {
                 valid = json
@@ -1633,16 +2447,30 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         }
     }
 
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if let u = webView.url?.absoluteString, !u.isEmpty {
-            DispatchQueue.main.async { self.currentURL = u }
+    private func updateTabURL(for webView: WKWebView) {
+        guard let u = webView.url?.absoluteString, !u.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if let tab = self.tabs.first(where: { $0.webView === webView }) {
+                tab.currentURL = u
+                if let scheme = webView.url?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    tab.isNewTabPage = false
+                }
+                if tab.id == self.activeTabID {
+                    self.currentURL = u
+                }
+            } else if webView === self.activeTab.webView {
+                self.currentURL = u
+            }
         }
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        updateTabURL(for: webView)
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        if let u = webView.url?.absoluteString, !u.isEmpty {
-            DispatchQueue.main.async { self.currentURL = u }
-        }
+        updateTabURL(for: webView)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -1679,10 +2507,51 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         return popup.webView
     }
 
+    private func shouldOpenInPopup(url: URL?, windowFeatures: WKWindowFeatures) -> Bool {
+        // 1. JS window.open() 空白窗（常用于支付/SSO/下载中转，必须保留 window.opener）
+        guard let url = url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return true
+        }
+        // 2. 显式指定了小尺寸的弹窗
+        if let w = windowFeatures.width?.doubleValue, w > 0, w < 1050 {
+            return true
+        }
+        if let h = windowFeatures.height?.doubleValue, h > 0, h < 850 {
+            return true
+        }
+        // 3. 常见 OAuth / SSO / 账户中心域名与路径
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        let oauthHosts = [
+            "accounts.google.com", "accountscenter.meta.com", "auth.meta.com",
+            "login.microsoftonline.com", "login.live.com", "appleid.apple.com",
+            "facebook.com", "instagram.com", "meta.com"
+        ]
+        if oauthHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            if host.contains("meta.com") || host.contains("accounts.google.com")
+                || host.contains("login.") || host.contains("appleid.")
+                || path.contains("oauth") || path.contains("login") || path.contains("signin") || path.contains("auth") {
+                return true
+            }
+        }
+        if path.contains("/oauth") || path.contains("/signin") || path.contains("/v3/signin") {
+            return true
+        }
+        return false
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil else { return nil }
-        return openPopup(configuration: configuration, initialURL: navigationAction.request.url)
+        let targetURL = navigationAction.request.url
+        if shouldOpenInPopup(url: targetURL, windowFeatures: windowFeatures) {
+            return openPopup(configuration: configuration, initialURL: targetURL)
+        }
+        if let urlStr = targetURL?.absoluteString, !urlStr.isEmpty {
+            Self.log("\(email): open target=_blank in newTab \(urlStr)")
+            newTab(url: urlStr, focusAddressBar: false)
+        }
+        return nil
     }
 
     func webView(_ webView: WKWebView,
@@ -1737,31 +2606,37 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        updateTabURL(for: webView)
         if let u = webView.url?.absoluteString, !u.isEmpty {
-            DispatchQueue.main.async { self.currentURL = u }
             if !isBlank && site == "google" && u.lowercased().contains("gemini.google.com/usage") {
-                scheduleUsageCapture(attempt: 1)
+                scheduleUsageCapture(attempt: 1, targetWebView: webView)
             }
         }
-        loginCheckWork?.cancel()
-        autoPersist()
-        let work = DispatchWorkItem { [weak self] in self?.checkLogin(attempt: 1) }
-        loginCheckWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        autoPersist(from: webView)
+        if tabs.contains(where: { $0.webView === webView }) {
+            saveTabsState()
+        }
+        if primaryTab?.webView === webView {
+            loginCheckWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.checkLogin(attempt: 1) }
+            loginCheckWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        }
     }
 
-    private func scheduleUsageCapture(attempt: Int) {
+    private func scheduleUsageCapture(attempt: Int, targetWebView: WKWebView? = nil) {
         guard attempt <= 8 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 1 ? 1.8 : 1.0)) { [weak self] in
             guard let self = self else { return }
-            let cur = self.webView.url?.absoluteString.lowercased() ?? ""
+            let wv = targetWebView ?? self.activeTab.webView
+            let cur = wv.url?.absoluteString.lowercased() ?? ""
             guard cur.contains("gemini.google.com/usage") else { return }
-            GeminiUsageProbe.extractFromWebView(self.webView) { [weak self] parsed in
+            GeminiUsageProbe.extractFromWebView(wv) { [weak self] parsed in
                 guard let self = self else { return }
                 if let parsed = parsed {
                     self.onGoogleUsageExtracted?(parsed)
                 } else {
-                    self.scheduleUsageCapture(attempt: attempt + 1)
+                    self.scheduleUsageCapture(attempt: attempt + 1, targetWebView: wv)
                 }
             }
         }
@@ -1791,13 +2666,14 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         default:
             js = "(function(){var u=(location.href||'').toLowerCase();if(u.indexOf('accounts.google.com/signin')>=0||u.indexOf('accounts.google.com/v3/signin')>=0)return false;return true;})()"
         }
-        webView.evaluateJavaScript(js) { [weak self] res, err in
+        let targetWV = primaryTab?.webView ?? activeTab.webView
+        targetWV.evaluateJavaScript(js) { [weak self] res, err in
             guard let self = self else { return }
             let ok = (res as? Bool) ?? false
-            let url = self.webView.url?.absoluteString ?? ""
+            let url = targetWV.url?.absoluteString ?? ""
             if ok || attempt >= 3 {
                 Self.log("\(self.email): loginOk=\(ok) site=\(self.site) attempt=\(attempt) url=\(url) err=\(err?.localizedDescription ?? "")")
-                if ok { self.autoPersist() }
+                if ok { self.autoPersist(from: targetWV) }
                 self.onLoginChecked?(ok)
             } else {
                 let retry = DispatchWorkItem { [weak self] in self?.checkLogin(attempt: attempt + 1) }
@@ -1809,16 +2685,28 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     func stop(persist: Bool = true) {
         loginCheckWork?.cancel()
-        urlObservation?.invalidate()
-        backObservation?.invalidate()
-        forwardObservation?.invalidate()
+        if persist && !isBlank { saveTabsState() }
         let activePopups = Array(popups.values)
         popups.removeAll()
         for p in activePopups { p.close() }
         if persist && !isBlank { autoPersist() }
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebDownloadManager.handlerName)
-        webView.stopLoading()
-        webView.removeFromSuperview()
+        museSidebarLoadingObs?.invalidate()
+        museSidebarLoadingObs = nil
+        if let sideWV = museSidebarWebView {
+            sideWV.configuration.userContentController.removeScriptMessageHandler(forName: WebDownloadManager.handlerName)
+            sideWV.configuration.userContentController.removeScriptMessageHandler(forName: DownloadableWKWebView.contextLinkHandlerName)
+            sideWV.navigationDelegate = nil
+            sideWV.uiDelegate = nil
+            sideWV.stopLoading()
+            sideWV.removeFromSuperview()
+            museSidebarWebView = nil
+        }
+        let allTabs = tabs
+        tabs.removeAll()
+        primaryTab = nil
+        for tab in allTabs {
+            tab.stop()
+        }
     }
 
     static func log(_ line: String) {
@@ -1953,7 +2841,7 @@ final class BrowserPool: ObservableObject {
             if s.webView.url == nil {
                 if let u = initialURL, u.hasPrefix("http://") || u.hasPrefix("https://") {
                     if !s.navigate(u) { s.loadDefault() }
-                } else {
+                } else if !s.restoreTabsStateIfAvailable() {
                     s.loadDefault()
                 }
             }
@@ -2208,19 +3096,25 @@ final class GeminiUsageProbe: NSObject, WKNavigationDelegate {
     }
 }
 
-// MARK: - SwiftUI 承载 WKWebView
+// MARK: - SwiftUI 承载 WKWebView（支持单 Tab 或当前激活 Tab）
 struct IsolatedBrowserView: NSViewRepresentable {
     let session: BrowserSession?
+    let webView: WKWebView?
+
+    init(session: BrowserSession?, webView: WKWebView? = nil) {
+        self.session = session
+        self.webView = webView
+    }
 
     func makeNSView(context: Context) -> NSView {
-        guard let s = session else {
+        guard let target = webView ?? session?.webView else {
             let v = NSView()
             v.wantsLayer = true
             v.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
             return v
         }
-        s.webView.removeFromSuperview()
-        return s.webView
+        target.removeFromSuperview()
+        return target
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {}
