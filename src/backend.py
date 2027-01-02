@@ -432,6 +432,26 @@ def cmd_set_created_by(args):
     out({"ok": True, "accounts": accs, "createdBy": created_by})
 
 
+def cmd_set_proxy(args):
+    email = (args.get("email") or "").strip()
+    proxy = (args.get("proxy") or "").strip()[:300]
+    if not email:
+        out({"ok": False, "error": "账号不能为空"})
+        return
+    accs = store.load_accounts()
+    target = next((a for a in accs if a["email"] == email), None)
+    if not target:
+        out({"ok": False, "error": "账号不存在"})
+        return
+    if proxy:
+        target["proxy"] = proxy
+    else:
+        target.pop("proxy", None)
+    target["updatedAt"] = int(time.time())
+    store.save_accounts(accs)
+    out({"ok": True, "accounts": accs, "proxy": proxy})
+
+
 def cmd_backfill_created_by(args):
     dev_name = (args.get("deviceName") or "").strip()[:60] or store.get_device_name()
     accs = store.load_accounts()
@@ -565,6 +585,8 @@ def cmd_duplicate(args):
             new_acc["homeUrl"] = hu if "://" in hu else ("https://" + hu)
     elif src.get("homeUrl"):
         new_acc["homeUrl"] = src["homeUrl"]
+    if src.get("proxy"):
+        new_acc["proxy"] = str(src["proxy"]).strip()[:300]
 
     store.clear_deleted(new_email)
     accs.insert(src_idx + 1, new_acc)
@@ -849,6 +871,8 @@ def _build_sync_manifest(bump_order=False):
             item["createdBy"] = a["createdBy"]
         if a.get("homeUrl"):
             item["homeUrl"] = a["homeUrl"]
+        if a.get("proxy"):
+            item["proxy"] = str(a["proxy"]).strip()[:300]
         if item["site"] == "google":
             item["googleApps"] = store.infer_google_apps(a)
         if a.get("password"):
@@ -1021,6 +1045,8 @@ def cmd_sync_merge(args):
                 new_acc["createdBy"] = str(r["createdBy"]).strip()[:60]
             if r.get("homeUrl"):
                 new_acc["homeUrl"] = str(r["homeUrl"]).strip()
+            if r.get("proxy"):
+                new_acc["proxy"] = str(r["proxy"]).strip()[:300]
             if r_site == "google" and isinstance(r.get("googleApps"), list):
                 new_acc["apps"] = store.normalize_google_apps(r.get("googleApps"))
             if r.get("password"):
@@ -1062,6 +1088,12 @@ def cmd_sync_merge(args):
                     existing["homeUrl"] = str(r["homeUrl"]).strip()
                 elif "homeUrl" in existing:
                     existing.pop("homeUrl", None)
+                if "proxy" in r:
+                    r_proxy = str(r.get("proxy") or "").strip()[:300]
+                    if r_proxy:
+                        existing["proxy"] = r_proxy
+                    else:
+                        existing.pop("proxy", None)
                 if r.get("profileId"):
                     existing["profileId"] = str(r["profileId"])
                 existing["updatedAt"] = r_updated
@@ -1076,6 +1108,9 @@ def cmd_sync_merge(args):
                     account_changed = True
                 if not existing.get("homeUrl") and r.get("homeUrl"):
                     existing["homeUrl"] = str(r["homeUrl"]).strip()
+                    account_changed = True
+                if not existing.get("proxy") and r.get("proxy"):
+                    existing["proxy"] = str(r["proxy"]).strip()[:300]
                     account_changed = True
             if not existing.get("createdBy") and r.get("createdBy"):
                 existing["createdBy"] = str(r["createdBy"]).strip()[:60]
@@ -1199,7 +1234,7 @@ COMMANDS = {
     "export_profiles": cmd_export_profiles, "open": cmd_open,
     "close_all": cmd_close_all, "space_name": cmd_space_name, "touch": cmd_touch,
     "rename": cmd_rename, "rename_email": cmd_rename_email, "set_site": cmd_set_site,
-    "set_created_by": cmd_set_created_by, "backfill_created_by": cmd_backfill_created_by,
+    "set_created_by": cmd_set_created_by, "set_proxy": cmd_set_proxy, "backfill_created_by": cmd_backfill_created_by,
     "duplicate": cmd_duplicate,
     "promote_blank": cmd_promote_blank, "add_blank": cmd_add_blank,
     "quota": cmd_quota, "set_quota": cmd_set_quota, "refresh_quotas": cmd_refresh_quotas,

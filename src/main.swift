@@ -105,9 +105,43 @@ struct SourceFilterOption: Identifiable, Equatable {
     var id: String { key }
 }
 
+enum AccountSortMode: String, CaseIterable, Identifiable {
+    case manual
+    case quotaHigh
+    case expirySoon
+    case recentUsed
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .manual: return "手动排序"
+        case .quotaHigh: return "剩余额度优先"
+        case .expirySoon: return "额度刷新优先"
+        case .recentUsed: return "最近使用"
+        }
+    }
+}
+
+enum AccountAlertFilter: String, CaseIterable, Identifiable {
+    case none
+    case expiringSoon
+    case lowQuota
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return "全部状态"
+        case .expiringSoon: return "Cookie将过期(3天)"
+        case .lowQuota: return "低额度(≤20%)"
+        }
+    }
+}
+
 private var appVersionLabel: String {
     (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.15"
+        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.16"
 }
 
 enum GoogleSubFilter: String, CaseIterable, Identifiable {
@@ -140,6 +174,7 @@ struct Account: Identifiable, Equatable {
     var effectiveSite: String = "muse"
     var homeUrl: String = ""
     var resolvedHomeUrl: String = ""
+    var proxy: String = ""
     var googleApps: [String] = []
     var id: String { email }
 
@@ -199,7 +234,7 @@ struct QuotaInfo: Codable, Equatable {
         "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
     ]
 
-    var weeklyResetLabel: String? {
+    var weeklyResetMonthDay: (month: Int, day: Int)? {
         let raw = detail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
         let lines = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -222,7 +257,7 @@ struct QuotaInfo: Codable, Equatable {
            let dr = Range(match.range(at: 2), in: target),
            let m = Self.monthMap[target[mr].lowercased()],
            let d = Int(target[dr]), (1...31).contains(d) {
-            return "\(m)月\(d)日"
+            return (m, d)
         }
         let zhPattern = #"(\d{1,2})月(\d{1,2})日"#
         if let regex = try? NSRegularExpression(pattern: zhPattern),
@@ -231,15 +266,60 @@ struct QuotaInfo: Codable, Equatable {
            let dr = Range(match.range(at: 2), in: target),
            let m = Int(target[mr]), (1...12).contains(m),
            let d = Int(target[dr]), (1...31).contains(d) {
-            return "\(m)月\(d)日"
+            return (m, d)
         }
         return nil
     }
 
+    var weeklyResetLabel: String? {
+        guard let md = weeklyResetMonthDay else { return nil }
+        return "\(md.month)月\(md.day)日"
+    }
+
+    var weeklyResetDaysRemaining: Int? {
+        guard let md = weeklyResetMonthDay else { return nil }
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let year = cal.component(.year, from: today)
+        guard let thisYearDate = cal.date(from: DateComponents(year: year, month: md.month, day: md.day)) else {
+            return nil
+        }
+        var diff = cal.dateComponents([.day], from: today, to: thisYearDate).day ?? 0
+        if diff < -60,
+           let nextYearDate = cal.date(from: DateComponents(year: year + 1, month: md.month, day: md.day)) {
+            diff = cal.dateComponents([.day], from: today, to: nextYearDate).day ?? diff
+        }
+        return diff
+    }
+
+    var weeklyResetCountdownLabel: String? {
+        guard let diff = weeklyResetDaysRemaining else { return nil }
+        if diff == 0 { return "今天" }
+        if diff > 0 { return "剩\(diff)天" }
+        return "待刷新"
+    }
+
+    var zhText: String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var out = trimmed
+        if let regex = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)\s*%\s*used\b"#, options: [.caseInsensitive]) {
+            out = regex.stringByReplacingMatches(
+                in: out,
+                range: NSRange(out.startIndex..., in: out),
+                withTemplate: "已用 $1%"
+            )
+        }
+        out = out.replacingOccurrences(of: "已使用", with: "已用")
+        return out
+    }
+
     var listDisplayText: String {
-        var base = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !base.isEmpty, let reset = weeklyResetLabel, !base.contains(reset) {
-            base = "\(base)(\(reset))"
+        var base = zhText
+        if let reset = weeklyResetLabel, !base.isEmpty {
+            base = base.replacingOccurrences(of: "(\(reset))", with: "")
+                .replacingOccurrences(of: "（\(reset)）", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let rem = remainingTokensLabel {
             return base.isEmpty ? rem : "\(base) · \(rem)"
@@ -315,6 +395,7 @@ class VM: ObservableObject {
     @Published var status = "就绪"
     @Published var busy = false
     @Published var cookieRevision = 0
+    @Published var expiryDates: [String: Date] = [:]
     @Published var egoProfiles: [EgoProfile] = []
     @Published var selectedProfileIds: Set<String> = []
     private var didLoadEgoProfiles = false
@@ -341,6 +422,7 @@ class VM: ObservableObject {
             let effSite = d["effectiveSite"] as? String ?? (type == "blank" ? "blank" : (rawSite.isEmpty ? "muse" : rawSite))
             let rawHome = d["homeUrl"] as? String ?? ""
             let resolvedHome = d["resolvedHomeUrl"] as? String ?? rawHome
+            let proxyVal = (d["proxy"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let apps = d["googleApps"] as? [String] ?? []
             return Account(email: email, type: type, secret: secret,
                            profileId: d["profileId"] as? String ?? "",
@@ -351,7 +433,60 @@ class VM: ObservableObject {
                            effectiveSite: effSite,
                            homeUrl: rawHome,
                            resolvedHomeUrl: resolvedHome,
+                           proxy: proxyVal,
                            googleApps: apps)
+        }
+        syncProxyCacheWithAccounts()
+        rebuildExpiryCache()
+    }
+
+    private var migratedLegacyProxies = false
+    private func syncProxyCacheWithAccounts() {
+        let localAll = AccountProxyStore.loadAll()
+        var pendingMigrations: [(String, String)] = []
+        for acc in accounts where acc.type != "blank" {
+            let p = acc.proxy.trimmingCharacters(in: .whitespacesAndNewlines)
+            let localP = localAll[acc.email]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !p.isEmpty {
+                if localP != p {
+                    AccountProxyStore.save(p, for: acc.email)
+                }
+            } else if !localP.isEmpty && !migratedLegacyProxies {
+                pendingMigrations.append((acc.email, localP))
+            } else if !localP.isEmpty {
+                AccountProxyStore.save("", for: acc.email)
+            }
+        }
+        if !migratedLegacyProxies {
+            migratedLegacyProxies = true
+            for (em, p) in pendingMigrations {
+                Backend.shared.call("set_proxy", ["email": em, "proxy": p]) { [weak self] res in
+                    if case .success(let obj) = res, let arr = obj["accounts"] as? [[String: Any]] {
+                        self?.applyAccounts(arr)
+                    }
+                }
+            }
+        }
+    }
+
+    func rebuildExpiryCache() {
+        let snapshot = accounts
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var map: [String: Date] = [:]
+            for acc in snapshot where acc.type == "cookie" {
+                let path = AppPaths.ensureRuntimeCookie(email: acc.email, sourcePath: acc.secret) ?? (acc.secret.isEmpty ? nil : acc.secret)
+                guard let p = path else { continue }
+                if acc.siteEnum == .muse, let dev = IsolatedCookie.deviceExpiry(path: p) {
+                    map[acc.email] = dev.date
+                } else if acc.siteEnum == .google, let cred = IsolatedCookie.googleLoginExpiry(path: p) {
+                    map[acc.email] = cred.date
+                } else if let exp = IsolatedCookie.earliestExpiry(path: p) {
+                    map[acc.email] = exp
+                }
+            }
+            DispatchQueue.main.async {
+                self?.expiryDates = map
+            }
         }
     }
 
@@ -1095,6 +1230,26 @@ class VM: ObservableObject {
         }
     }
 
+    func setProxy(email: String, proxy: String, completion: ((Bool, String?) -> Void)? = nil) {
+        let trimmed = proxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        Backend.shared.call("set_proxy", ["email": email, "proxy": trimmed]) { [weak self] res in
+            guard let self = self else { return }
+            switch res {
+            case .success(let obj):
+                if obj["ok"] as? Bool == true {
+                    if let arr = obj["accounts"] as? [[String: Any]] {
+                        self.applyAccounts(arr)
+                    }
+                    completion?(true, nil)
+                } else {
+                    completion?(false, obj["error"] as? String ?? "保存代理失败")
+                }
+            case .failure(let e):
+                completion?(false, e.localizedDescription)
+            }
+        }
+    }
+
     func backfillCreatedBy(deviceName: String, completion: ((Bool, String) -> Void)? = nil) {
         let trimmed = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         Backend.shared.call("backfill_created_by", ["deviceName": trimmed]) { [weak self] res in
@@ -1457,20 +1612,99 @@ struct LightTextButton: ViewModifier {
     }
 }
 
+private struct CompactActionButtonStyle: ButtonStyle {
+    var primary: Bool = false
+    @State private var hovered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fg: Color = {
+            if primary {
+                return isEnabled ? Color(red: 0.00, green: 0.42, blue: 0.88) : .secondary.opacity(0.50)
+            }
+            return isEnabled ? .primary.opacity(0.82) : .secondary.opacity(0.42)
+        }()
+        let bg: Color = {
+            if primary {
+                if !isEnabled { return Color.blue.opacity(0.04) }
+                if configuration.isPressed { return Color.blue.opacity(0.18) }
+                return hovered ? Color.blue.opacity(0.14) : Color.blue.opacity(0.09)
+            }
+            if !isEnabled { return Color.gray.opacity(0.04) }
+            if configuration.isPressed { return Color.gray.opacity(0.14) }
+            return hovered ? Color.gray.opacity(0.08) : Color.white.opacity(0.75)
+        }()
+        let strokeColor: Color = primary
+            ? Color.blue.opacity(isEnabled ? (hovered ? 0.30 : 0.18) : 0.08)
+            : Color.gray.opacity(isEnabled ? (hovered ? 0.28 : 0.16) : 0.10)
+
+        return configuration.label
+            .foregroundColor(fg)
+            .background(RoundedRectangle(cornerRadius: 6).fill(bg))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(strokeColor, lineWidth: 0.7))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+            .onHover { hovered = $0 }
+    }
+}
+
 // MARK: - 账号卡片
 struct AccountCard: View {
     let acc: Account
     let selected: Bool
     let isOpen: Bool
     let quota: QuotaInfo?
+    let expiryDate: Date?
     let onSelect: () -> Void
     let onOpen: () -> Void
     @State private var lastTap: Date = .distantPast
 
+    private var expiryBadge: (text: String, color: Color)? {
+        guard acc.type == "cookie", let exp = expiryDate else { return nil }
+        let secs = exp.timeIntervalSinceNow
+        if secs <= 0 {
+            return ("已过期", Color(red: 0.85, green: 0.22, blue: 0.18))
+        }
+        if secs <= 3 * 86400 {
+            let hours = Int(secs / 3600)
+            let label = hours < 24 ? "\(max(1, hours))h过期" : "\(Int(ceil(secs / 86400)))天过期"
+            return (label, Color(red: 0.85, green: 0.50, blue: 0.08))
+        }
+        return nil
+    }
+
+    private var usedFraction: CGFloat? {
+        guard acc.supportsQuota, let p = quota?.percent else { return nil }
+        return CGFloat(min(max(1.0 - Double(p) / 100.0, 0.0), 1.0))
+    }
+
+    private var progressFillColor: Color {
+        guard let p = quota?.percent else { return .clear }
+        if p <= 10 { return Color(red: 0.88, green: 0.25, blue: 0.20) }
+        if p <= 30 { return Color(red: 0.90, green: 0.55, blue: 0.10) }
+        return Color(red: 0.00, green: 0.48, blue: 0.96)
+    }
+
     var body: some View {
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 10)
-                .fill(selected ? Color.blue.opacity(0.06) : Color.white.opacity(0.72))
+                .fill(selected ? Color.blue.opacity(0.05) : Color.white.opacity(0.82))
+                .overlay(
+                    GeometryReader { geo in
+                        if let frac = usedFraction, frac > 0 {
+                            let barW = geo.size.width * frac
+                            ZStack(alignment: .bottomLeading) {
+                                Rectangle()
+                                    .fill(progressFillColor.opacity(selected ? 0.13 : 0.08))
+                                    .frame(width: barW, height: geo.size.height)
+                                Rectangle()
+                                    .fill(progressFillColor.opacity(0.32))
+                                    .frame(width: barW, height: 1.5)
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                )
             if selected {
                 Capsule().fill(Color(red: 0.00, green: 0.51, blue: 0.98))
                     .frame(width: 2.5, height: 26)
@@ -1520,9 +1754,31 @@ struct AccountCard: View {
                                 cardBadge(acc.mailBadgeLabel, color: AccountSite.mail.badgeColor)
                             }
                         }
+                        if let eb = expiryBadge {
+                            cardBadge(eb.text, color: eb.color)
+                        }
+                        if acc.supportsQuota, let reset = quota?.weeklyResetLabel, !reset.isEmpty {
+                            Text(reset)
+                                .font(.system(size: 8.5))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .help("额度刷新日期：\(reset)")
+                        }
+                        if acc.supportsQuota, let countdown = quota?.weeklyResetCountdownLabel, !countdown.isEmpty {
+                            Text(countdown)
+                                .font(.system(size: 8.5))
+                                .foregroundColor(countdown == "今天" || countdown == "待刷新"
+                                    ? Color(red: 0.00, green: 0.42, blue: 0.88)
+                                    : .secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .help(countdown == "今天" ? "预计今日刷新额度"
+                                      : (countdown == "待刷新" ? "刷新日期已过，建议刷额度" : "距额度刷新：\(countdown)"))
+                        }
                         if acc.type != "blank", !acc.createdBy.isEmpty {
-                            Spacer(minLength: 4)
-                            HStack(spacing: 3) {
+                            Spacer(minLength: 2)
+                            HStack(spacing: 2) {
                                 Image(systemName: "desktopcomputer")
                                     .font(.system(size: 7.5))
                                     .foregroundColor(.secondary.opacity(0.75))
@@ -1536,7 +1792,7 @@ struct AccountCard: View {
                         }
                     }
                     if acc.supportsQuota, let q = quota, !q.listDisplayText.isEmpty {
-                        let tipParts = [q.text, q.detail, q.extra].filter { !$0.isEmpty }
+                        let tipParts = [q.zhText, q.detail, q.extra].filter { !$0.isEmpty }
                         Text(q.listDisplayText)
                             .font(.system(size: 9, weight: .medium))
                             .foregroundColor(quotaColor)
@@ -1747,6 +2003,11 @@ struct ContentView: View {
     @State private var nameDraft = ""
     @State private var createdByDraft = ""
     @State private var homeUrlDraft = ""
+    @State private var proxyDraft = ""
+    @State private var savedProxyRaw = ""
+    @State private var proxyError: String?
+    @State private var localProxyCandidates: [LocalProxyCandidate] = []
+    @State private var isScanningProxies = false
     @State private var deleteTarget: Account?
     @State private var resetTarget: Account?
     @State private var promoteTarget: Account?
@@ -1760,6 +2021,8 @@ struct ContentView: View {
     private static let uiSourceKey = "ui.sourceFilter"
 
     @State private var searchText = ""
+    @AppStorage("ui.sortMode") private var sortModeRaw: String = AccountSortMode.manual.rawValue
+    @State private var alertFilter: AccountAlertFilter = .none
     @State private var groupFilter: AccountGroupFilter = {
         let raw = UserDefaults.standard.string(forKey: "ui.groupFilter") ?? ""
         return AccountGroupFilter(rawValue: raw) ?? .all
@@ -1804,6 +2067,64 @@ struct ContentView: View {
         return sourceFilterOptions.first(where: { $0.key == cur })?.label ?? cur
     }
 
+    private var sortMode: AccountSortMode {
+        AccountSortMode(rawValue: sortModeRaw) ?? .manual
+    }
+
+    private var filteredAndSortedAccounts: [Account] {
+        let now = Date()
+        let filtered = vm.accounts.filter { acc in
+            let cb = acc.createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchSource: Bool = {
+                guard let sf = effectiveSourceFilter else { return true }
+                if acc.type == "blank" { return false }
+                return sf == sourceNoneKey ? cb.isEmpty : (cb == sf)
+            }()
+            let matchAlert: Bool = {
+                switch alertFilter {
+                case .none:
+                    return true
+                case .expiringSoon:
+                    guard acc.type == "cookie", let exp = vm.expiryDates[acc.email] else { return false }
+                    return exp.timeIntervalSince(now) <= 3 * 86400
+                case .lowQuota:
+                    guard acc.supportsQuota, let p = vm.quotas[acc.email]?.percent else { return false }
+                    return p <= 20
+                }
+            }()
+            return groupFilter.matches(acc)
+                && (groupFilter != .google || googleSubFilter.matches(acc))
+                && matchSource
+                && matchAlert
+                && (searchText.isEmpty
+                    || acc.name.localizedCaseInsensitiveContains(searchText)
+                    || acc.email.localizedCaseInsensitiveContains(searchText))
+        }
+        switch sortMode {
+        case .manual:
+            return filtered
+        case .quotaHigh:
+            return filtered.sorted { a, b in
+                let pa = vm.quotas[a.email]?.percent ?? -1
+                let pb = vm.quotas[b.email]?.percent ?? -1
+                if pa != pb { return pa > pb }
+                return a.email.localizedCaseInsensitiveCompare(b.email) == .orderedAscending
+            }
+        case .expirySoon:
+            return filtered.sorted { a, b in
+                let da = a.supportsQuota ? (vm.quotas[a.email]?.weeklyResetDaysRemaining ?? Int.max) : Int.max
+                let db = b.supportsQuota ? (vm.quotas[b.email]?.weeklyResetDaysRemaining ?? Int.max) : Int.max
+                if da != db { return da < db }
+                return a.email.localizedCaseInsensitiveCompare(b.email) == .orderedAscending
+            }
+        case .recentUsed:
+            return filtered.sorted { a, b in
+                if a.lastUsed != b.lastUsed { return a.lastUsed > b.lastUsed }
+                return a.email.localizedCaseInsensitiveCompare(b.email) == .orderedAscending
+            }
+        }
+    }
+
     var body: some View {
         let webExpanded = shortcutState.isWebFullscreen && vm.activeSessionKey != nil && pool.session(for: vm.activeSessionKey) != nil
         HStack(spacing: 0) {
@@ -1811,6 +2132,7 @@ struct ContentView: View {
                 leftPanel
                     .frame(width: clampedLeftPanelWidth)
                     .frame(maxHeight: .infinity)
+                    .clipped()
                 PanelResizeHandle(
                     helpText: "拖动调整左侧账号栏宽度（继续左拖收起，双击恢复默认）",
                     onDragChanged: { delta in
@@ -1899,6 +2221,21 @@ struct ContentView: View {
             shortcutState.onStatus = { [weak vm] msg in
                 vm?.status = msg
             }
+            shortcutState.onNewBlankPage = { [weak vm] in
+                vm?.openBlank()
+            }
+            shortcutState.onRefreshAllQuotas = { [weak vm] in
+                vm?.refreshQuotas()
+            }
+            shortcutState.onImportTxt = {
+                showImporter = true
+            }
+            if let email = vm.selectedAccount?.email {
+                let p = AccountProxyStore.proxyString(for: email)
+                proxyDraft = p
+                savedProxyRaw = p
+            }
+            refreshLocalProxies()
             shortcutState.syncActiveSession(vm.activeSessionKey)
             shortcutState.startEscMonitor()
             if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--export-to=") }) {
@@ -1918,6 +2255,9 @@ struct ContentView: View {
         }
         .onDisappear {
             shortcutState.stopEscMonitor()
+            shortcutState.onNewBlankPage = nil
+            shortcutState.onRefreshAllQuotas = nil
+            shortcutState.onImportTxt = nil
         }
         .onReceive(pool.$sessions) { sessions in
             let has = !sessions.isEmpty
@@ -1938,12 +2278,23 @@ struct ContentView: View {
             nameDraft = vm.selectedAccount?.name ?? ""
             createdByDraft = vm.selectedAccount?.createdBy ?? ""
             homeUrlDraft = vm.selectedAccount?.homeUrl ?? ""
+            let p = vm.selectedAccount.map { AccountProxyStore.proxyString(for: $0.email) } ?? ""
+            proxyDraft = p
+            savedProxyRaw = p
+            proxyError = nil
+        }
+        .onChange(of: vm.cookieRevision) { _ in
+            vm.rebuildExpiryCache()
         }
         .onChange(of: vm.accounts) { _ in
             if let acc = vm.selectedAccount {
                 if nameDraft != acc.name { nameDraft = acc.name }
                 if createdByDraft != acc.createdBy { createdByDraft = acc.createdBy }
                 if homeUrlDraft != acc.homeUrl { homeUrlDraft = acc.homeUrl }
+                if savedProxyRaw != acc.proxy {
+                    savedProxyRaw = acc.proxy
+                    proxyDraft = acc.proxy
+                }
             }
             if !vm.accounts.isEmpty, let cur = sourceFilter, !sourceFilterOptions.contains(where: { $0.key == cur }) {
                 sourceFilter = nil
@@ -2105,12 +2456,59 @@ struct ContentView: View {
             .padding(.top, 12)
             .padding(.bottom, 8)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                 TextField("搜索账号", text: $searchText)
                     .softField()
+                Menu {
+                    Button {
+                        vm.refreshQuotas()
+                    } label: {
+                        Label("刷新全部额度", systemImage: "chart.bar")
+                    }
+                    Divider()
+                    Section("排序方式") {
+                        ForEach(AccountSortMode.allCases) { mode in
+                            Button {
+                                sortModeRaw = mode.rawValue
+                            } label: {
+                                HStack {
+                                    Text(mode.label)
+                                    if sortMode == mode { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Section("状态筛选") {
+                        ForEach(AccountAlertFilter.allCases) { af in
+                            Button {
+                                alertFilter = af
+                            } label: {
+                                HStack {
+                                    Text(af.label)
+                                    if alertFilter == af { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: (sortMode != .manual || alertFilter != .none)
+                        ? "line.3.horizontal.decrease.circle.fill"
+                        : "arrow.up.arrow.down")
+                        .font(.system(size: 11.5))
+                        .foregroundColor((sortMode != .manual || alertFilter != .none)
+                            ? Color(red: 0.00, green: 0.42, blue: 0.88)
+                            : .secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("排序、状态筛选与刷新全部额度")
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
@@ -2125,6 +2523,9 @@ struct ContentView: View {
                     } label: {
                         Text(f == .all ? "全部" : "\(f.rawValue) \(count)")
                             .font(.system(size: 9.5, weight: active ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .padding(.horizontal, 2)
                             .frame(maxWidth: .infinity)
                             .frame(height: 22)
                             .background(
@@ -2157,6 +2558,9 @@ struct ContentView: View {
                         } label: {
                             Text(sf == .all ? "全部" : "\(sf.rawValue) \(cnt)")
                                 .font(.system(size: 9, weight: active ? .semibold : .regular))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .padding(.horizontal, 2)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 20)
                                 .background(
@@ -2192,33 +2596,59 @@ struct ContentView: View {
                     .softField()
                 Button("+") { vm.setKeepAlive(vm.keepAlive + 1) }
                     .pillButton().fixedSize()
-                Text("· 存活 \(vm.activeCount)")
-                    .font(.system(size: 10)).foregroundColor(.secondary).fixedSize()
-                Spacer(minLength: 2)
-                Button("导入 txt") { showImporter = true }
-                    .pillButton(primary: true)
+                Spacer(minLength: 4)
+                Text("存活 \(vm.activeCount)")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
                     .fixedSize()
-                    .disabled(vm.busy)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
 
+            if sortMode != .manual || alertFilter != .none {
+                HStack(spacing: 4) {
+                    if sortMode != .manual {
+                        Button {
+                            sortModeRaw = AccountSortMode.manual.rawValue
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text(sortMode.label)
+                                Image(systemName: "xmark").font(.system(size: 7.5, weight: .bold))
+                            }
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                            .padding(.horizontal, 6)
+                            .frame(height: 18)
+                            .background(Color.blue.opacity(0.09), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if alertFilter != .none {
+                        Button {
+                            alertFilter = .none
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text(alertFilter.label)
+                                Image(systemName: "xmark").font(.system(size: 7.5, weight: .bold))
+                            }
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(Color(red: 0.85, green: 0.50, blue: 0.08))
+                            .padding(.horizontal, 6)
+                            .frame(height: 18)
+                            .background(Color.orange.opacity(0.11), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+            }
+
             ScrollView {
                 LazyVStack(spacing: 5) {
-                    ForEach(vm.accounts.filter { acc in
-                        let cb = acc.createdBy.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let matchSource: Bool = {
-                            guard let sf = effectiveSourceFilter else { return true }
-                            if acc.type == "blank" { return false }
-                            return sf == sourceNoneKey ? cb.isEmpty : (cb == sf)
-                        }()
-                        return groupFilter.matches(acc)
-                            && (groupFilter != .google || googleSubFilter.matches(acc))
-                            && matchSource
-                            && (searchText.isEmpty
-                                || acc.name.localizedCaseInsensitiveContains(searchText)
-                                || acc.email.localizedCaseInsensitiveContains(searchText))
-                    }) { acc in
+                    ForEach(filteredAndSortedAccounts) { acc in
                         let selectAccount = {
                             vm.selected = acc.email
                             vm.activeSessionKey = pool.session(for: acc.email) != nil ? acc.email : nil
@@ -2231,6 +2661,7 @@ struct ContentView: View {
                             selected: vm.selected == acc.email,
                             isOpen: pool.session(for: acc.email) != nil,
                             quota: vm.quotas[acc.email],
+                            expiryDate: vm.expiryDates[acc.email],
                             onSelect: selectAccount,
                             onOpen: {
                                 vm.selected = acc.email
@@ -2239,7 +2670,11 @@ struct ContentView: View {
                         )
                         .onDrag { NSItemProvider(object: acc.email as NSString) }
                         .onDrop(of: [.utf8PlainText], delegate: AccountDropDelegate(targetEmail: acc.email) { dragged in
-                            vm.moveAccount(draggedEmail: dragged, before: acc.email)
+                            if sortMode == .manual {
+                                vm.moveAccount(draggedEmail: dragged, before: acc.email)
+                            } else {
+                                vm.status = "当前非手动排序，已忽略拖拽调整顺序"
+                            }
                         })
                         .contextMenu {
                             Button(acc.type == "blank" ? "打开空白隔离页" : "打开内置页") {
@@ -2341,6 +2776,13 @@ struct ContentView: View {
                                 }
                             }
                             Divider()
+                            if acc.type != "blank" {
+                                Button("复制邮箱") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(acc.email, forType: .string)
+                                    vm.status = "已复制邮箱：\(acc.email)"
+                                }
+                            }
                             Button("修改备注名") {
                                 selectAccount()
                                 withAnimation { sidebarVisible = true }
@@ -2364,38 +2806,115 @@ struct ContentView: View {
             }
             .frame(maxHeight: .infinity)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 5) {
-                    TextField("或粘贴 cookie 路径", text: $vm.importText)
+            Rectangle()
+                .fill(Color.black.opacity(0.06))
+                .frame(height: 0.8)
+
+            VStack(spacing: 5) {
+                HStack(spacing: 4) {
+                    TextField("cookie 路径", text: $vm.importText)
                         .softField()
-                    Button("导入") { vm.importTextLines() }
-                        .pillButton()
-                        .disabled(vm.busy)
+                        .help("粘贴 cookie 文件路径（支持多行）")
+                    Button {
+                        vm.importTextLines()
+                    } label: {
+                        Text("导入")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .frame(height: 26)
+                    }
+                    .buttonStyle(CompactActionButtonStyle())
+                    .fixedSize()
+                    .disabled(vm.busy)
+                    .help("导入输入框中的 cookie 路径")
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Text("导入 txt")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .frame(height: 26)
+                    }
+                    .buttonStyle(CompactActionButtonStyle())
+                    .fixedSize()
+                    .disabled(vm.busy)
+                    .help("选择 txt 文件批量导入账号")
                 }
-                HStack(spacing: 6) {
-                    Button("内部打开") { vm.openInternal() }
-                        .pillButton(primary: true)
-                        .disabled(vm.selected == nil || vm.busy)
-                    Button("当前Cookie注入ego") { vm.openInEgo() }
-                        .pillButton()
-                        .disabled(!vm.canInjectEgo || vm.busy)
+                HStack(spacing: 5) {
+                    Button {
+                        vm.openInternal()
+                    } label: {
+                        Text("打开内置页")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 26)
+                    }
+                    .buttonStyle(CompactActionButtonStyle(primary: true))
+                    .disabled(vm.selected == nil || vm.busy)
+                    .help("在内置隔离页中打开当前选中账号")
+                    Button {
+                        vm.openInEgo()
+                    } label: {
+                        Text("注入 ego")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 26)
+                    }
+                    .buttonStyle(CompactActionButtonStyle())
+                    .disabled(!vm.canInjectEgo || vm.busy)
+                    .help("将当前选中账号的 Cookie 注入 ego 浏览器")
                 }
-                HStack(spacing: 6) {
-                    Button("空白隔离页") { vm.openBlank() }
-                        .pillButton()
-                    Button("释放全部实例") { vm.closeAll() }
-                        .pillButton()
-                        .disabled(vm.busy)
+                HStack(spacing: 5) {
+                    Button {
+                        vm.openBlank()
+                    } label: {
+                        Text("空白页")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
+                    }
+                    .buttonStyle(CompactActionButtonStyle())
+                    .help("新建空白隔离页")
+                    Button {
+                        vm.closeAll()
+                    } label: {
+                        Text("释放全部")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
+                    }
+                    .buttonStyle(CompactActionButtonStyle())
+                    .disabled(vm.busy)
+                    .help("释放全部已打开的隔离页实例")
+                    Button {
+                        vm.loadEgoProfiles()
+                        showProfilePicker = true
+                    } label: {
+                        Text("同步/导出")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
+                    }
+                    .buttonStyle(CompactActionButtonStyle())
+                    .disabled(vm.busy)
+                    .help("从 ego 同步 / 导出 Cookie")
                 }
-                Button("从 ego 同步 / 导出 Cookie") {
-                    vm.loadEgoProfiles()
-                    showProfilePicker = true
-                }
-                .pillButton()
-                .disabled(vm.busy)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
         }
         .background(Color(red: 0.968, green: 0.973, blue: 0.988))
     }
@@ -2710,6 +3229,186 @@ struct ContentView: View {
                             }
                         }
                     }
+                    if acc.type != "blank" {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 4) {
+                                Text("独立代理（可选）").font(.system(size: 10)).foregroundColor(.secondary)
+                                Spacer(minLength: 2)
+                                if !savedProxyRaw.isEmpty {
+                                    Text("已启用")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .foregroundColor(Color(red: 0.06, green: 0.56, blue: 0.50))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color(red: 0.06, green: 0.56, blue: 0.50).opacity(0.11), in: Capsule())
+                                }
+                                Menu {
+                                    if isScanningProxies {
+                                        Text("正在扫描本地代理...")
+                                    } else if localProxyCandidates.isEmpty {
+                                        Text("未探测到可用本地代理")
+                                    } else {
+                                        let nodeListeners = localProxyCandidates.filter { $0.source == "listener" }
+                                        let liveListeners = nodeListeners.filter { $0.isReachable }
+                                        let otherDetected = localProxyCandidates.filter { $0.source != "listener" && $0.source != "history" }
+                                        let history = localProxyCandidates.filter { $0.source == "history" }
+
+                                        if !nodeListeners.isEmpty {
+                                            let groupOrder = ["Oracle", "当前订阅", "一元机场", "BigMe"]
+                                            let groupNames = Array(Set(nodeListeners.map { $0.group.isEmpty ? "其他订阅" : $0.group }))
+                                                .sorted { a, b in
+                                                    let ia = groupOrder.firstIndex(of: a) ?? 999
+                                                    let ib = groupOrder.firstIndex(of: b) ?? 999
+                                                    if ia != ib { return ia < ib }
+                                                    return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+                                                }
+                                            let regionOrder = ["自建", "节点", "香港", "台湾", "日本", "新加坡", "美国", "韩国", "英国", "德国", "法国", "加拿大", "澳大利亚", "马来西亚", "印度", "荷兰", "泰国", "越南", "菲律宾", "印尼", "土耳其", "阿根廷", "俄罗斯", "其他"]
+
+                                            Section("Clash 节点（\(liveListeners.count)/\(nodeListeners.count) 在线）") {
+                                                ForEach(groupNames, id: \.self) { gName in
+                                                    let items = nodeListeners.filter { ($0.group.isEmpty ? "其他订阅" : $0.group) == gName }
+                                                    let liveCount = items.filter { $0.isReachable }.count
+                                                    let regions = Array(Set(items.map { $0.region.isEmpty ? "其他" : $0.region }))
+                                                        .sorted { a, b in
+                                                            let ia = regionOrder.firstIndex(of: a) ?? 999
+                                                            let ib = regionOrder.firstIndex(of: b) ?? 999
+                                                            if ia != ib { return ia < ib }
+                                                            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+                                                        }
+                                                    Menu("\(gName)（\(liveCount)/\(items.count)）") {
+                                                        if regions.count <= 1 || items.count <= 8 {
+                                                            ForEach(items) { item in
+                                                                Button {
+                                                                    proxyDraft = item.url
+                                                                    saveProxyForSelected(acc.email)
+                                                                } label: {
+                                                                    let portText = item.url.split(separator: ":").last.map(String.init) ?? item.url
+                                                                    HStack {
+                                                                        Text("\(item.isReachable ? "" : "○ ")\(item.label) · :\(portText)")
+                                                                        if savedProxyRaw == item.url { Image(systemName: "checkmark") }
+                                                                    }
+                                                                }
+                                                                .disabled(!item.isReachable)
+                                                            }
+                                                        } else {
+                                                            ForEach(regions, id: \.self) { rName in
+                                                                let rItems = items.filter { ($0.region.isEmpty ? "其他" : $0.region) == rName }
+                                                                let rLive = rItems.filter { $0.isReachable }.count
+                                                                Menu("\(rName)（\(rLive)/\(rItems.count)）") {
+                                                                    ForEach(rItems) { item in
+                                                                        Button {
+                                                                            proxyDraft = item.url
+                                                                            saveProxyForSelected(acc.email)
+                                                                        } label: {
+                                                                            let portText = item.url.split(separator: ":").last.map(String.init) ?? item.url
+                                                                            HStack {
+                                                                                Text("\(item.isReachable ? "" : "○ ")\(item.label) · :\(portText)")
+                                                                                if savedProxyRaw == item.url { Image(systemName: "checkmark") }
+                                                                            }
+                                                                        }
+                                                                        .disabled(!item.isReachable)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if liveListeners.count < nodeListeners.count,
+                                               FileManager.default.fileExists(atPath: AccountProxyStore.mergedClashYAMLURL.path) {
+                                                Button("定位合并配置（导入 Clash Verge）") {
+                                                    NSWorkspace.shared.activateFileViewerSelecting([AccountProxyStore.mergedClashYAMLURL])
+                                                }
+                                            }
+                                        }
+
+                                        if !otherDetected.isEmpty {
+                                            Section("本机通用代理") {
+                                                ForEach(otherDetected) { item in
+                                                    Button {
+                                                        proxyDraft = item.url
+                                                        saveProxyForSelected(acc.email)
+                                                    } label: {
+                                                        HStack {
+                                                            Text("\(item.label) · \(item.url.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "socks5://", with: ""))")
+                                                            if savedProxyRaw == item.url { Image(systemName: "checkmark") }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !history.isEmpty {
+                                            Section("其他账号已用") {
+                                                ForEach(history) { item in
+                                                    Button {
+                                                        proxyDraft = item.url
+                                                        saveProxyForSelected(acc.email)
+                                                    } label: {
+                                                        HStack {
+                                                            Text(item.url)
+                                                            if savedProxyRaw == item.url { Image(systemName: "checkmark") }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Divider()
+                                    if FileManager.default.fileExists(atPath: AccountProxyStore.syncScriptURL.path) {
+                                        Button("同步合并全部订阅节点") {
+                                            syncMergedClashNodes()
+                                        }
+                                    }
+                                    Button("重新扫描本地代理") {
+                                        refreshLocalProxies()
+                                    }
+                                    if !savedProxyRaw.isEmpty {
+                                        Button("清除当前代理", role: .destructive) {
+                                            proxyDraft = ""
+                                            saveProxyForSelected(acc.email)
+                                        }
+                                    }
+                                } label: {
+                                    Text("选择 ▾")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundColor(Color(red: 0.00, green: 0.42, blue: 0.88))
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .padding(.horizontal, 6)
+                                .frame(height: 18)
+                                .background(Color.blue.opacity(0.08), in: Capsule())
+                                .fixedSize()
+                                .help("自动检测 Clash 独立节点端口、系统代理与历史代理")
+                            }
+                            HStack(spacing: 4) {
+                                TextField("http://host:port", text: $proxyDraft, onCommit: {
+                                    saveProxyForSelected(acc.email)
+                                })
+                                .softField()
+                                .help("支持 http / https / socks5，可选 user:pass@；随账号通过 WebDAV 同步")
+                                Button("保存") {
+                                    saveProxyForSelected(acc.email)
+                                }
+                                .pillButton()
+                                .fixedSize()
+                                if !savedProxyRaw.isEmpty {
+                                    Button("清除") {
+                                        proxyDraft = ""
+                                        saveProxyForSelected(acc.email)
+                                    }
+                                    .destructiveButton()
+                                    .fixedSize()
+                                }
+                            }
+                            if let err = proxyError {
+                                Text(err)
+                                    .font(.system(size: 9))
+                                    .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
                     if acc.supportsQuota {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
@@ -2723,7 +3422,7 @@ struct ContentView: View {
                                     .pillButton().fixedSize()
                             }
                             if let q = vm.quotas[acc.email] {
-                                Text(q.text.isEmpty ? "未获取" : q.text)
+                                Text(q.zhText.isEmpty ? "未获取" : q.zhText)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(quotaColor(q))
                                 if let p = q.percent {
@@ -2926,6 +3625,85 @@ struct ContentView: View {
     private func runtimeCookiePath(for acc: Account) -> String? {
         guard acc.type == "cookie" else { return nil }
         return AppPaths.ensureRuntimeCookie(email: acc.email, sourcePath: acc.secret)
+    }
+
+    private func saveProxyForSelected(_ email: String) {
+        let trimmed = proxyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let check = AccountProxyStore.buildProxyConfiguration(from: trimmed)
+            if let err = check.error {
+                proxyError = err
+                return
+            }
+        }
+        proxyError = nil
+        AccountProxyStore.save(trimmed, for: email)
+        savedProxyRaw = trimmed
+        vm.setProxy(email: email, proxy: trimmed) { ok, err in
+            if !ok, let err = err {
+                self.proxyError = err
+            }
+        }
+        refreshLocalProxies()
+        if let session = pool.session(for: email) {
+            if let err = session.reloadProxyConfig() {
+                proxyError = err
+                return
+            }
+            vm.status = trimmed.isEmpty
+                ? "已清除代理（建议释放并重开以重置现有连接）"
+                : "已保存代理（新连接生效；建议释放重开以重置现有连接）"
+        } else {
+            vm.status = trimmed.isEmpty ? "已清除代理" : "已保存代理，打开该账号时生效"
+        }
+    }
+
+    private func refreshLocalProxies() {
+        let exclude = vm.selectedAccount?.email
+        isScanningProxies = true
+        DispatchQueue.global(qos: .utility).async {
+            let found = AccountProxyStore.discoverLocalProxies(excludingEmail: exclude)
+            DispatchQueue.main.async {
+                localProxyCandidates = found
+                isScanningProxies = false
+            }
+        }
+    }
+
+    private func syncMergedClashNodes() {
+        let script = AccountProxyStore.syncScriptURL
+        guard FileManager.default.fileExists(atPath: script.path) else {
+            vm.status = "未找到 sync_clash_nodes.rb"
+            return
+        }
+        vm.status = "正在合并全部 Clash 订阅节点..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ruby")
+            proc.arguments = [script.path]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let ok = proc.terminationStatus == 0
+                let firstLine = out.components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+                DispatchQueue.main.async {
+                    if ok {
+                        vm.status = "节点合并完成：\(firstLine)（请在 Clash Verge 刷新/启用 clash_all_nodes.yaml）"
+                    } else {
+                        vm.status = "节点合并失败：\(firstLine)"
+                    }
+                    refreshLocalProxies()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    vm.status = "节点合并失败：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 }
 
@@ -3761,6 +4539,18 @@ struct SessionToolbarView: View {
                 .pillButton()
                 .fixedSize()
                 .help("查看、搜索、导入、导出、编辑或清空当前隔离页的 Cookie")
+            Button {
+                session.toggleMute()
+            } label: {
+                Image(systemName: session.isMuted ? "speaker.slash.fill" : "speaker.wave.2")
+                    .softIconButton()
+                    .foregroundColor(session.isMuted
+                        ? Color(red: 0.85, green: 0.45, blue: 0.08) : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(session.isMuted
+                ? "取消静音当前账号网页（⌘⇧M；仅控制 <audio>/<video>）"
+                : "静音当前账号网页（⌘⇧M；仅控制 <audio>/<video>，不含跨域受限帧/Web Audio）")
             Button {
                 session.reload()
             } label: {
@@ -5516,12 +6306,39 @@ struct ShanghaoqiApp: App {
         WindowGroup { ContentView() }
             .windowStyle(.hiddenTitleBar)
             .commands {
+                CommandGroup(after: .appInfo) {
+                    Button("检查更新…") {
+                        MacUpdater.shared.openDialog()
+                    }
+                    Divider()
+                    Button("打开数据目录") {
+                        NSWorkspace.shared.open(AppPaths.dataDir)
+                    }
+                }
+                CommandMenu("账号") {
+                    Button("刷新全部额度") {
+                        shortcutState.onRefreshAllQuotas?()
+                    }
+                    Button("导入 txt…") {
+                        shortcutState.onImportTxt?()
+                    }
+                    Divider()
+                    Button("打开数据目录") {
+                        NSWorkspace.shared.open(AppPaths.dataDir)
+                    }
+                }
                 CommandMenu("内置页") {
                     Button("新建标签页") {
                         shortcutState.newTabInActiveSession()
                     }
                     .keyboardShortcut("t", modifiers: .command)
                     .disabled(!shortcutState.canNewTab)
+
+                    Button("新建空白页") {
+                        shortcutState.newBlankPage()
+                    }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .disabled(shortcutState.isPopupFocused)
 
                     Button("定位地址栏") {
                         shortcutState.focusAddressBarInActiveSession()
@@ -5571,6 +6388,12 @@ struct ShanghaoqiApp: App {
 
                     Divider()
 
+                    Button(shortcutState.isActivePageMuted ? "取消静音当前页" : "静音当前页") {
+                        shortcutState.toggleMuteActivePage()
+                    }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                    .disabled(!shortcutState.canMuteActivePage)
+
                     Button(shortcutState.isWebFullscreen ? "退出网页全屏" : "网页全屏") {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             shortcutState.toggleWebFullscreen()
@@ -5578,6 +6401,13 @@ struct ShanghaoqiApp: App {
                     }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
                     .disabled(!shortcutState.canToggleWebFullscreen)
+                }
+                CommandGroup(replacing: .help) {
+                    Button("打开 GitHub 主页") {
+                        if let url = URL(string: "https://github.com/ioszhe/muse-switcher-mac") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
                 }
             }
     }

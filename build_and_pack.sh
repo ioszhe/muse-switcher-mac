@@ -11,11 +11,23 @@ ARCH="${ARCH:-universal}"
 
 PY_FILES=(backend.py cookie_export.py ego_bridge.py quota.py store.py)
 
-echo "[1/4] 校验并同步 Python 后端脚本..."
+echo "[1/4] 校验并同步 Python 后端脚本与本地化资源..."
 for f in "${PY_FILES[@]}"; do
   python3 -m py_compile "$SRC_DIR/$f"
   cp "$SRC_DIR/$f" "$RES_DIR/$f"
 done
+
+mkdir -p "$RES_DIR/zh-Hans.lproj"
+cat > "$RES_DIR/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "上号器 2.0";
+"CFBundleName" = "上号器2.0";
+EOF
+INFO_PLIST="$APP_PATH/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDevelopmentRegion zh-Hans" "$INFO_PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string zh-Hans" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$INFO_PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string zh-Hans" "$INFO_PLIST"
 
 echo "[2/4] 编译 SwiftUI 前端 ($ARCH)..."
 compile_arch() {

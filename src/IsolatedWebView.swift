@@ -3,6 +3,358 @@ import AppKit
 import SwiftUI
 import WebKit
 import CryptoKit
+import Network
+import CFNetwork
+
+struct LocalProxyCandidate: Identifiable, Hashable {
+    let url: String
+    let label: String
+    let source: String // "system" | "clash" | "listener" | "history"
+    var group: String = ""
+    var region: String = ""
+    var isReachable: Bool = true
+    var id: String { "\(source)|\(url)|\(label)" }
+}
+
+// MARK: - 单账号本地代理配置（独立保存至 data/proxies.json，不修改 accounts.json 以兼容多端同步）
+enum AccountProxyStore {
+    static var mergedClashYAMLURL: URL {
+        AppPaths.dataDir.deletingLastPathComponent().appendingPathComponent("clash_all_nodes.yaml")
+    }
+
+    static var mergedListenersJSONURL: URL {
+        AppPaths.dataDir.appendingPathComponent("clash_listeners.json")
+    }
+
+    static var syncScriptURL: URL {
+        AppPaths.dataDir.deletingLastPathComponent().appendingPathComponent("sync_clash_nodes.rb")
+    }
+
+    private static var fileURL: URL {
+        AppPaths.dataDir.appendingPathComponent("proxies.json")
+    }
+
+    static func loadAll() -> [String: String] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+            return [:]
+        }
+        return dict
+    }
+
+    static func proxyString(for email: String) -> String {
+        loadAll()[email]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    static func save(_ raw: String, for email: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var all = loadAll()
+        if trimmed.isEmpty {
+            all.removeValue(forKey: email)
+        } else {
+            all[email] = trimmed
+        }
+        try? FileManager.default.createDirectory(at: AppPaths.dataDir, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: all, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    static func remove(for email: String) {
+        save("", for: email)
+    }
+
+    static func buildProxyConfiguration(from raw: String) -> (config: ProxyConfiguration?, error: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, nil) }
+
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let comps = URLComponents(string: normalized),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty,
+              let portInt = comps.port, portInt > 0, portInt <= 65535,
+              let port = NWEndpoint.Port(rawValue: UInt16(portInt)) else {
+            return (nil, "格式无效，示例：http://127.0.0.1:7890 或 socks5://user:pass@host:port")
+        }
+
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
+        var cfg: ProxyConfiguration
+        switch scheme {
+        case "http":
+            cfg = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+        case "https":
+            cfg = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: NWProtocolTLS.Options())
+        case "socks5", "socks5h":
+            cfg = ProxyConfiguration(socksv5Proxy: endpoint)
+        default:
+            return (nil, "仅支持 http / https / socks5 协议")
+        }
+        if let user = comps.user, !user.isEmpty {
+            cfg.applyCredential(username: user, password: comps.password ?? "")
+        }
+        return (cfg, nil)
+    }
+
+    static func discoverLocalProxies(excludingEmail: String? = nil) -> [LocalProxyCandidate] {
+        var results: [LocalProxyCandidate] = []
+        var seenURLs = Set<String>()
+
+        func appendUnique(url: String, label: String, source: String) {
+            let clean = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !seenURLs.contains(clean) else { return }
+            seenURLs.insert(clean)
+            results.append(LocalProxyCandidate(url: clean, label: label, source: source))
+        }
+
+        // 1. 系统代理（CFNetworkCopySystemProxySettings）
+        if let rawDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+            if (rawDict[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.intValue == 1,
+               let host = rawDict[kCFNetworkProxiesHTTPProxy as String] as? String, !host.isEmpty,
+               let port = (rawDict[kCFNetworkProxiesHTTPPort as String] as? NSNumber)?.intValue, port > 0 {
+                appendUnique(url: "http://\(host):\(port)", label: "系统 HTTP", source: "system")
+            }
+            if (rawDict[kCFNetworkProxiesHTTPSEnable as String] as? NSNumber)?.intValue == 1,
+               let host = rawDict[kCFNetworkProxiesHTTPSProxy as String] as? String, !host.isEmpty,
+               let port = (rawDict[kCFNetworkProxiesHTTPSPort as String] as? NSNumber)?.intValue, port > 0 {
+                appendUnique(url: "http://\(host):\(port)", label: "系统 HTTPS", source: "system")
+            }
+            if (rawDict[kCFNetworkProxiesSOCKSEnable as String] as? NSNumber)?.intValue == 1,
+               let host = rawDict[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty,
+               let port = (rawDict[kCFNetworkProxiesSOCKSPort as String] as? NSNumber)?.intValue, port > 0 {
+                appendUnique(url: "socks5://\(host):\(port)", label: "系统 SOCKS5", source: "system")
+            }
+        }
+
+        // 2. 本地 Clash Verge / Mihomo / ClashX 配置文件（仅读取端口与 listeners，不读取节点密码或订阅链接）
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let yamlPaths = [
+            "\(home)/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+            "\(home)/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/config.yaml",
+            "\(home)/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml",
+            "\(home)/.config/clash/config.yaml",
+            "\(home)/.config/mihomo/config.yaml",
+            "\(home)/.config/clash.meta/config.yaml"
+        ]
+
+        var mixedPorts: [Int] = []
+        var httpPorts: [Int] = []
+        var socksPorts: [Int] = []
+        struct RawListener {
+            var name = ""
+            var type = ""
+            var port = 0
+            var listen = "127.0.0.1"
+            var proxy = ""
+        }
+        var listeners: [RawListener] = []
+
+        func parseIntValue(_ line: String) -> Int? {
+            guard let idx = line.firstIndex(of: ":") else { return nil }
+            let raw = line[line.index(after: idx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard let val = Int(raw), val > 0, val <= 65535 else { return nil }
+            return val
+        }
+
+        func parseStrValue(_ line: String) -> String {
+            guard let idx = line.firstIndex(of: ":") else { return "" }
+            return line[line.index(after: idx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        }
+
+        for path in yamlPaths {
+            guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            var inListeners = false
+            var curListener: RawListener?
+
+            func flushListener() {
+                if let l = curListener, l.port > 0, l.port <= 65535 {
+                    listeners.append(l)
+                }
+                curListener = nil
+            }
+
+            for rawLine in content.components(separatedBy: .newlines) {
+                let noComment: String = {
+                    if let hash = rawLine.firstIndex(of: "#") {
+                        return String(rawLine[..<hash])
+                    }
+                    return rawLine
+                }()
+                let trimmed = noComment.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty { continue }
+                let leadingSpaces = noComment.prefix { $0 == " " || $0 == "\t" }.count
+
+                if leadingSpaces == 0 {
+                    if inListeners {
+                        flushListener()
+                        inListeners = false
+                    }
+                    if trimmed.hasPrefix("listeners:") {
+                        inListeners = true
+                    } else if trimmed.hasPrefix("mixed-port:") || trimmed.hasPrefix("verge_mixed_port:") {
+                        if let p = parseIntValue(trimmed), !mixedPorts.contains(p) { mixedPorts.append(p) }
+                    } else if trimmed.hasPrefix("port:") || trimmed.hasPrefix("verge_port:") {
+                        if let p = parseIntValue(trimmed), !httpPorts.contains(p) { httpPorts.append(p) }
+                    } else if trimmed.hasPrefix("socks-port:") || trimmed.hasPrefix("verge_socks_port:") {
+                        if let p = parseIntValue(trimmed), !socksPorts.contains(p) { socksPorts.append(p) }
+                    }
+                    continue
+                }
+
+                if inListeners {
+                    func applyKV(_ kv: String, into item: inout RawListener) {
+                        if kv.hasPrefix("name:") { item.name = parseStrValue(kv) }
+                        else if kv.hasPrefix("type:") { item.type = parseStrValue(kv).lowercased() }
+                        else if kv.hasPrefix("port:") { item.port = parseIntValue(kv) ?? item.port }
+                        else if kv.hasPrefix("listen:") { item.listen = parseStrValue(kv) }
+                        else if kv.hasPrefix("proxy:") { item.proxy = parseStrValue(kv) }
+                    }
+                    if trimmed.hasPrefix("- ") {
+                        flushListener()
+                        var next = RawListener()
+                        let rest = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                        if rest.hasPrefix("{") && rest.hasSuffix("}") {
+                            let inner = rest.dropFirst().dropLast()
+                            for part in inner.split(separator: ",") {
+                                applyKV(part.trimmingCharacters(in: .whitespaces), into: &next)
+                            }
+                        } else {
+                            applyKV(rest, into: &next)
+                        }
+                        curListener = next
+                    } else if var cur = curListener {
+                        applyKV(trimmed, into: &cur)
+                        curListener = cur
+                    }
+                }
+            }
+            flushListener()
+        }
+
+        // 1.5 多订阅合并节点元数据（data/clash_listeners.json，不含任何敏感凭证）
+        if let metaData = try? Data(contentsOf: mergedListenersJSONURL),
+           let metaArr = try? JSONSerialization.jsonObject(with: metaData) as? [[String: Any]] {
+            // 先并发探测所有端口，避免 72 个关闭端口串行超时（72 * 120ms = 8.6s → < 200ms）
+            var openSet = Set<Int>()
+            let lock = NSLock()
+            let probeGroup = DispatchGroup()
+            let queue = DispatchQueue.global(qos: .utility)
+            for item in metaArr {
+                guard let port = item["port"] as? Int, port > 0, port <= 65535 else { continue }
+                probeGroup.enter()
+                queue.async {
+                    let ok = isLocalPortReachable(host: "127.0.0.1", port: port, timeoutMs: 80)
+                    if ok {
+                        lock.lock()
+                        openSet.insert(port)
+                        lock.unlock()
+                    }
+                    probeGroup.leave()
+                }
+            }
+            probeGroup.wait()
+
+            for item in metaArr {
+                guard let port = item["port"] as? Int,
+                      let url = item["url"] as? String,
+                      let name = item["name"] as? String else { continue }
+                let group = (item["group"] as? String ?? "其他订阅").trimmingCharacters(in: .whitespacesAndNewlines)
+                let region = (item["region"] as? String ?? "其他").trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty, !seenURLs.contains(clean) else { continue }
+                seenURLs.insert(clean)
+                results.append(LocalProxyCandidate(
+                    url: clean,
+                    label: name,
+                    source: "listener",
+                    group: group.isEmpty ? "其他订阅" : group,
+                    region: region.isEmpty ? "其他" : region,
+                    isReachable: openSet.contains(port)
+                ))
+            }
+        }
+
+        // 先放带节点名的 listeners（如果用户配了单订阅多端口且不在 clash_listeners.json 中）
+        for l in listeners {
+            let host = (l.listen.isEmpty || l.listen == "0.0.0.0" || l.listen == "::") ? "127.0.0.1" : l.listen
+            guard isLocalPortReachable(host: host, port: l.port) else { continue }
+            var tag = !l.proxy.isEmpty ? l.proxy : (!l.name.isEmpty ? l.name : "listener")
+            if let dotRange = tag.range(of: " · 已用") {
+                tag = String(tag[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+            if l.type == "socks" || l.type == "socks5" {
+                let u = "socks5://\(host):\(l.port)"
+                if !seenURLs.contains(u) {
+                    seenURLs.insert(u)
+                    results.append(LocalProxyCandidate(url: u, label: "\(tag) (SOCKS5)", source: "listener", group: "当前订阅", region: "节点", isReachable: true))
+                }
+            } else {
+                let u = "http://\(host):\(l.port)"
+                if !seenURLs.contains(u) {
+                    seenURLs.insert(u)
+                    results.append(LocalProxyCandidate(url: u, label: tag, source: "listener", group: "当前订阅", region: "节点", isReachable: true))
+                }
+            }
+        }
+
+        for p in mixedPorts where isLocalPortReachable(host: "127.0.0.1", port: p) {
+            appendUnique(url: "http://127.0.0.1:\(p)", label: "Clash 混合 HTTP", source: "clash")
+            appendUnique(url: "socks5://127.0.0.1:\(p)", label: "Clash 混合 SOCKS5", source: "clash")
+        }
+        for p in httpPorts where isLocalPortReachable(host: "127.0.0.1", port: p) {
+            appendUnique(url: "http://127.0.0.1:\(p)", label: "Clash HTTP", source: "clash")
+        }
+        for p in socksPorts where isLocalPortReachable(host: "127.0.0.1", port: p) {
+            appendUnique(url: "socks5://127.0.0.1:\(p)", label: "Clash SOCKS5", source: "clash")
+        }
+
+        // 3. 其他账号已配置过的代理（方便复用）
+        let allSaved = loadAll()
+        for (email, raw) in allSaved.sorted(by: { $0.key < $1.key }) {
+            if let ex = excludingEmail, email == ex { continue }
+            appendUnique(url: raw, label: "已用代理", source: "history")
+        }
+
+        return results
+    }
+
+    private static func isLocalPortReachable(host: String, port: Int, timeoutMs: Int32 = 120) -> Bool {
+        guard port > 0, port <= 65535 else { return false }
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return false }
+        defer { close(sock) }
+
+        let flags = fcntl(sock, F_GETFL, 0)
+        _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        let targetHost = (host == "localhost") ? "127.0.0.1" : host
+        guard inet_pton(AF_INET, targetHost, &addr.sin_addr) == 1 else { return false }
+
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if res == 0 { return true }
+        if errno != EINPROGRESS { return false }
+
+        var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+        let ready = poll(&pfd, 1, timeoutMs)
+        guard ready > 0 else { return false }
+
+        var err: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) == 0 else { return false }
+        return err == 0
+    }
+}
 
 // MARK: - 应用数据目录（遵循 macOS 规范：~/Library/Application Support/MuseSwitcher/data/，支持 MUSE_DATA_DIR 覆盖）
 enum AppPaths {
@@ -1043,6 +1395,9 @@ final class BuiltInShortcutState: ObservableObject {
     @Published var isPopupFocused = false
 
     var onStatus: ((String) -> Void)?
+    var onNewBlankPage: (() -> Void)?
+    var onRefreshAllQuotas: (() -> Void)?
+    var onImportTxt: (() -> Void)?
     private var escMonitor: Any?
 
     var hasActiveSession: Bool {
@@ -1109,6 +1464,28 @@ final class BuiltInShortcutState: ObservableObject {
               let session = BrowserPool.shared.session(for: key) else { return }
         session.newTab(focusAddressBar: true)
         onStatus?("已新建标签页")
+    }
+
+    func newBlankPage() {
+        guard !isPopupFocused else { return }
+        onNewBlankPage?()
+    }
+
+    var canMuteActivePage: Bool {
+        !isPopupFocused && hasActiveSession
+    }
+
+    var isActivePageMuted: Bool {
+        guard let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return false }
+        return session.isMuted
+    }
+
+    func toggleMuteActivePage() {
+        guard !isPopupFocused,
+              let key = activeSessionKey,
+              let session = BrowserPool.shared.session(for: key) else { return }
+        session.toggleMute()
     }
 
     func focusAddressBarInActiveSession() {
@@ -1746,6 +2123,53 @@ final class BrowserTab: ObservableObject, Identifiable {
 final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     static let safariDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
+    static let muteControlScript = """
+    (function(){
+      if (window.__museSetMuted) return;
+      window.__museMuted = false;
+      function applyMuteToEl(el, muted) {
+        try {
+          if (!el || (el.tagName !== 'AUDIO' && el.tagName !== 'VIDEO')) return;
+          if (muted) {
+            if (!el.dataset.__musePrevMuted) el.dataset.__musePrevMuted = el.muted ? '1' : '0';
+            el.muted = true;
+          } else if (el.dataset.__musePrevMuted !== undefined) {
+            el.muted = (el.dataset.__musePrevMuted === '1');
+            delete el.dataset.__musePrevMuted;
+          } else {
+            el.muted = false;
+          }
+        } catch (e) {}
+      }
+      function sweep(muted) {
+        try {
+          document.querySelectorAll('audio,video').forEach(function(el){ applyMuteToEl(el, muted); });
+        } catch (e) {}
+      }
+      window.__museSetMuted = function(flag) {
+        window.__museMuted = !!flag;
+        sweep(window.__museMuted);
+      };
+      document.addEventListener('play', function(ev) {
+        if (window.__museMuted && ev && ev.target) applyMuteToEl(ev.target, true);
+      }, true);
+      var obs = new MutationObserver(function(muts) {
+        if (!window.__museMuted) return;
+        for (var i = 0; i < muts.length; i++) {
+          var added = muts[i].addedNodes;
+          for (var j = 0; j < added.length; j++) {
+            var n = added[j];
+            if (!n || n.nodeType !== 1) continue;
+            if (n.tagName === 'AUDIO' || n.tagName === 'VIDEO') applyMuteToEl(n, true);
+            else if (n.querySelectorAll) n.querySelectorAll('audio,video').forEach(function(el){ applyMuteToEl(el, true); });
+          }
+        }
+      });
+      if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
+      else document.addEventListener('DOMContentLoaded', function(){ obs.observe(document.documentElement, { childList: true, subtree: true }); });
+    })();
+    """
+
     let email: String
     let cookiePath: String?
     let isBlank: Bool
@@ -1759,6 +2183,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     private(set) var museSidebarWebView: WKWebView?
     private var museSidebarLoadingObs: NSKeyValueObservation?
     private var isRestoringTabs = false
+    private(set) var appliedProxyRaw: String = ""
 
     @Published private(set) var tabs: [BrowserTab] = []
     @Published var activeTabID: UUID = UUID()
@@ -1768,6 +2193,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     @Published var canGoForward: Bool = false
     @Published var isMuseSidebarOpen: Bool = false
     @Published var isMuseSidebarLoading: Bool = false
+    @Published var isMuted: Bool = false
     @Published var isFindBarVisible: Bool = false
     @Published var findQuery: String = ""
     @Published var findMatchCase: Bool = false
@@ -1815,6 +2241,11 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             forMainFrameOnly: false
         ))
         cfg.userContentController.add(ContextLinkMessageHandler.shared, name: DownloadableWKWebView.contextLinkHandlerName)
+        cfg.userContentController.addUserScript(WKUserScript(
+            source: Self.muteControlScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
         if site == "muse" {
             let saved = try? String(contentsOfFile: AppPaths.webDataDir(email)
                 .appendingPathComponent("localStorage.json").path, encoding: .utf8)
@@ -2129,10 +2560,55 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         self.storeID = isBlank ? UUID() : Self.identifier(for: email)
         self.dataStore = WKWebsiteDataStore(forIdentifier: self.storeID)
         super.init()
+        _ = reloadProxyConfig()
         let firstTab = createTab(isNewTabPage: isBlank || self.defaultURL.isEmpty)
         self.tabs = [firstTab]
         self.primaryTab = firstTab
         self.activeTabID = firstTab.id
+    }
+
+    @discardableResult
+    func reloadProxyConfig() -> String? {
+        guard !isBlank else {
+            dataStore.proxyConfigurations = []
+            appliedProxyRaw = ""
+            return nil
+        }
+        let raw = AccountProxyStore.proxyString(for: email)
+        let parsed = AccountProxyStore.buildProxyConfiguration(from: raw)
+        if let err = parsed.error {
+            Self.log("\(email): invalid proxy config '\(raw)': \(err)")
+            return err
+        }
+        if let cfg = parsed.config {
+            dataStore.proxyConfigurations = [cfg]
+            appliedProxyRaw = raw
+            Self.log("\(email): applied proxy config")
+        } else {
+            dataStore.proxyConfigurations = []
+            appliedProxyRaw = ""
+        }
+        return nil
+    }
+
+    func applyMuteState(to webView: WKWebView) {
+        let js = "if(window.__museSetMuted){window.__museSetMuted(\(isMuted ? "true" : "false"));}"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    func setMuted(_ muted: Bool) {
+        isMuted = muted
+        for tab in tabs {
+            applyMuteState(to: tab.webView)
+        }
+        if let side = museSidebarWebView {
+            applyMuteState(to: side)
+        }
+        onStatus?(muted ? "已静音当前账号音视频元素" : "已取消静音")
+    }
+
+    func toggleMute() {
+        setMuted(!isMuted)
     }
 
     func inject(_ cookies: [IsolatedCookie], completion: @escaping () -> Void) {
@@ -2607,6 +3083,9 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         updateTabURL(for: webView)
+        if isMuted {
+            applyMuteState(to: webView)
+        }
         if let u = webView.url?.absoluteString, !u.isEmpty {
             if !isBlank && site == "google" && u.lowercased().contains("gemini.google.com/usage") {
                 scheduleUsageCapture(attempt: 1, targetWebView: webView)
