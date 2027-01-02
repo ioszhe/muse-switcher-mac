@@ -116,7 +116,7 @@ final class MacUpdater: ObservableObject {
 
     var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.16"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.17"
     }
 
     static func normalizeVersion(_ raw: String) -> String {

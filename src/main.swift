@@ -141,7 +141,7 @@ enum AccountAlertFilter: String, CaseIterable, Identifiable {
 
 private var appVersionLabel: String {
     (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.16"
+        .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.17"
 }
 
 enum GoogleSubFilter: String, CaseIterable, Identifiable {
@@ -444,7 +444,7 @@ class VM: ObservableObject {
     private func syncProxyCacheWithAccounts() {
         let localAll = AccountProxyStore.loadAll()
         var pendingMigrations: [(String, String)] = []
-        for acc in accounts where acc.type != "blank" {
+        for acc in accounts {
             let p = acc.proxy.trimmingCharacters(in: .whitespacesAndNewlines)
             let localP = localAll[acc.email]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !p.isEmpty {
@@ -2008,6 +2008,7 @@ struct ContentView: View {
     @State private var proxyError: String?
     @State private var localProxyCandidates: [LocalProxyCandidate] = []
     @State private var isScanningProxies = false
+    @ObservedObject private var sidecar = MihomoSidecarManager.shared
     @State private var deleteTarget: Account?
     @State private var resetTarget: Account?
     @State private var promoteTarget: Account?
@@ -2234,6 +2235,11 @@ struct ContentView: View {
                 let p = AccountProxyStore.proxyString(for: email)
                 proxyDraft = p
                 savedProxyRaw = p
+            }
+            if sidecar.mode == .sidecar {
+                sidecar.startIfEnabled { _, _ in
+                    refreshLocalProxies()
+                }
             }
             refreshLocalProxies()
             shortcutState.syncActiveSession(vm.activeSessionKey)
@@ -3229,8 +3235,7 @@ struct ContentView: View {
                             }
                         }
                     }
-                    if acc.type != "blank" {
-                        VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 4) {
                                 Text("独立代理（可选）").font(.system(size: 10)).foregroundColor(.secondary)
                                 Spacer(minLength: 2)
@@ -3243,6 +3248,62 @@ struct ContentView: View {
                                         .background(Color(red: 0.06, green: 0.56, blue: 0.50).opacity(0.11), in: Capsule())
                                 }
                                 Menu {
+                                    Section("代理内核与路由") {
+                                        Button {
+                                            sidecar.setMode(.system) { _, _ in
+                                                vm.status = "已切换为本地 TUN（跟随系统 / Clash Verge）"
+                                                refreshLocalProxies()
+                                            }
+                                        } label: {
+                                            HStack {
+                                                Text("本地 TUN（跟随系统）")
+                                                if sidecar.mode == .system { Image(systemName: "checkmark") }
+                                            }
+                                        }
+                                        Button {
+                                            vm.status = "正在启动内置 verge-mihomo 内核..."
+                                            sidecar.setMode(.sidecar) { ok, err in
+                                                vm.status = ok ? "已启动内置 verge-mihomo 独立节点内核" : "启动失败：\(err ?? "未知错误")"
+                                                refreshLocalProxies()
+                                            }
+                                        } label: {
+                                            HStack {
+                                                Text("内置 verge-mihomo（独立节点）")
+                                                if sidecar.mode == .sidecar { Image(systemName: "checkmark") }
+                                            }
+                                        }
+                                        Toggle(isOn: Binding(
+                                            get: { sidecar.bypassTUN },
+                                            set: { val in
+                                                vm.status = val ? "正在切换为直连物理网卡..." : "正在切换为经系统路由..."
+                                                sidecar.setBypassTUN(val) { ok, err in
+                                                    if !ok { vm.status = "切换失败：\(err ?? "未知错误")" }
+                                                    else if sidecar.mode == .sidecar {
+                                                        vm.status = val ? "内置内核已绕过本地 TUN（直连物理网卡）" : "内置内核已改为经系统路由出站"
+                                                    }
+                                                    refreshLocalProxies()
+                                                }
+                                            }
+                                        )) {
+                                            let ifaceTag = sidecar.detectedInterface.map { " (\($0))" } ?? ""
+                                            Text("绕过本地 TUN（绑物理网卡\(ifaceTag)）")
+                                        }
+                                        if sidecar.mode == .sidecar {
+                                            Button("重启内置内核") {
+                                                vm.status = "正在重启内置 verge-mihomo..."
+                                                sidecar.restart { ok, err in
+                                                    vm.status = ok ? "内置 verge-mihomo 已重启" : "重启失败：\(err ?? "未知错误")"
+                                                    refreshLocalProxies()
+                                                }
+                                            }
+                                        }
+                                        if FileManager.default.fileExists(atPath: sidecar.logURL.path) {
+                                            Button("打开内核日志") {
+                                                NSWorkspace.shared.open(sidecar.logURL)
+                                            }
+                                        }
+                                    }
+                                    Divider()
                                     if isScanningProxies {
                                         Text("正在扫描本地代理...")
                                     } else if localProxyCandidates.isEmpty {
@@ -3314,10 +3375,20 @@ struct ContentView: View {
                                                     }
                                                 }
                                             }
-                                            if liveListeners.count < nodeListeners.count,
-                                               FileManager.default.fileExists(atPath: AccountProxyStore.mergedClashYAMLURL.path) {
-                                                Button("定位合并配置（导入 Clash Verge）") {
-                                                    NSWorkspace.shared.activateFileViewerSelecting([AccountProxyStore.mergedClashYAMLURL])
+                                            if liveListeners.count < nodeListeners.count {
+                                                if sidecar.mode != .sidecar || !sidecar.state.isRunning {
+                                                    Button("启动内置节点内核（verge-mihomo）") {
+                                                        vm.status = "正在启动内置 verge-mihomo..."
+                                                        sidecar.setMode(.sidecar) { ok, err in
+                                                            vm.status = ok ? "已启动内置 verge-mihomo" : "启动失败：\(err ?? "未知错误")"
+                                                            refreshLocalProxies()
+                                                        }
+                                                    }
+                                                }
+                                                if FileManager.default.fileExists(atPath: AccountProxyStore.mergedClashYAMLURL.path) {
+                                                    Button("定位合并配置 YAML") {
+                                                        NSWorkspace.shared.activateFileViewerSelecting([AccountProxyStore.mergedClashYAMLURL])
+                                                    }
                                                 }
                                             }
                                         }
@@ -3379,7 +3450,91 @@ struct ContentView: View {
                                 .frame(height: 18)
                                 .background(Color.blue.opacity(0.08), in: Capsule())
                                 .fixedSize()
-                                .help("自动检测 Clash 独立节点端口、系统代理与历史代理")
+                                .help("切换本地 TUN / 内置 verge-mihomo，并选择独立节点")
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 2) {
+                                    ForEach(ProxyEngineMode.allCases) { m in
+                                        let active = (sidecar.mode == m)
+                                        Button {
+                                            guard sidecar.mode != m else { return }
+                                            if m == .sidecar {
+                                                vm.status = "正在启动内置 verge-mihomo..."
+                                                sidecar.setMode(.sidecar) { ok, err in
+                                                    vm.status = ok ? "已切到内置 verge-mihomo 独立节点" : "启动失败：\(err ?? "未知错误")"
+                                                    refreshLocalProxies()
+                                                }
+                                            } else {
+                                                sidecar.setMode(.system) { _, _ in
+                                                    vm.status = "已切到本地 TUN（跟随系统 / Clash Verge）"
+                                                    refreshLocalProxies()
+                                                }
+                                            }
+                                        } label: {
+                                            Text(m.title)
+                                                .font(.system(size: 10, weight: active ? .semibold : .medium))
+                                                .foregroundColor(active ? .white : .secondary)
+                                                .frame(maxWidth: .infinity)
+                                                .frame(height: 19)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                        .fill(active ? Color(red: 0.08, green: 0.45, blue: 0.90) : Color.clear)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(2)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+
+                                switch sidecar.state {
+                                case .running(let count, let iface):
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color(red: 0.08, green: 0.68, blue: 0.42)).frame(width: 5.5, height: 5.5)
+                                        Text(iface != nil ? "运行中 · \(count) 节点 · 直连 \(iface!)" : "运行中 · \(count) 节点 · 经系统路由")
+                                            .font(.system(size: 9))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .help(iface != nil ? "内置 verge-mihomo 运行中，绑定物理网卡 \(iface!) 直连出站（绕过本地 TUN）" : "内置 verge-mihomo 运行中，经系统路由出站")
+                                case .starting:
+                                    HStack(spacing: 4) {
+                                        ProgressView().controlSize(.mini).scaleEffect(0.65)
+                                        Text("正在启动内置内核…").font(.system(size: 9)).foregroundColor(.secondary)
+                                    }
+                                case .failed(let msg):
+                                    Text("启动失败：\(msg)")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
+                                        .lineLimit(2)
+                                        .help(msg)
+                                case .stopped:
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color.secondary.opacity(0.45)).frame(width: 5.5, height: 5.5)
+                                        Text("已停用内核 · 跟随系统 / 本地 TUN")
+                                            .font(.system(size: 9))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .help("已停用内置内核；未填写代理的账号走系统网络（如 Clash Verge TUN）")
+                                }
+                            }
+                            if sidecar.mode == .system && MihomoSidecarManager.isSidecarPortURL(savedProxyRaw) {
+                                HStack(spacing: 4) {
+                                    Text("该节点依赖内置内核，当前可能无法连通")
+                                        .font(.system(size: 8.8))
+                                        .foregroundColor(Color(red: 0.82, green: 0.46, blue: 0.04))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    Button("启内核") {
+                                        sidecar.setMode(.sidecar) { ok, err in
+                                            vm.status = ok ? "已启动内置 verge-mihomo" : "启动失败：\(err ?? "未知错误")"
+                                            refreshLocalProxies()
+                                        }
+                                    }
+                                    .font(.system(size: 8.8, weight: .medium))
+                                    .buttonStyle(.link)
+                                }
                             }
                             HStack(spacing: 4) {
                                 TextField("http://host:port", text: $proxyDraft, onCommit: {
@@ -3406,9 +3561,22 @@ struct ContentView: View {
                                     .font(.system(size: 9))
                                     .foregroundColor(Color(red: 0.85, green: 0.22, blue: 0.18))
                                     .fixedSize(horizontal: false, vertical: true)
+                            } else if !savedProxyRaw.isEmpty {
+                                let matchedLabel: String = {
+                                    if let hit = localProxyCandidates.first(where: { $0.url == savedProxyRaw }) {
+                                        let portPart = savedProxyRaw.split(separator: ":").last.map { ":\($0)" } ?? ""
+                                        return "当前节点：\(hit.label) \(portPart)"
+                                    }
+                                    return "当前代理：\(savedProxyRaw.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "socks5://", with: "socks5 "))"
+                                }()
+                                Text(matchedLabel)
+                                    .font(.system(size: 9))
+                                    .foregroundColor(Color(red: 0.06, green: 0.56, blue: 0.50))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(savedProxyRaw)
                             }
                         }
-                    }
                     if acc.supportsQuota {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
@@ -3646,13 +3814,42 @@ struct ContentView: View {
         }
         refreshLocalProxies()
         if let session = pool.session(for: email) {
-            if let err = session.reloadProxyConfig() {
-                proxyError = err
+            // 优先走内置内核账号专属槽位热切换（<50ms，不销毁 WebView，绕开 WebKit proxyConfigurations 缓存）
+            if let slot = session.sidecarSlotPort,
+               sidecar.state.isRunning,
+               let targetNode = sidecar.resolveNodeName(for: trimmed) {
+                vm.status = "正在热切换代理节点: \(targetNode)..."
+                sidecar.selectNodeAsync(slotPort: slot, nodeName: targetNode, closeExisting: true) { ok, err in
+                    if ok {
+                        session.reload(force: true)
+                        vm.status = trimmed.isEmpty
+                            ? "已切回本地 TUN / 系统出口（已刷新当前页）"
+                            : "已即时切换节点: \(targetNode)（已刷新当前页）"
+                    } else {
+                        self.proxyError = err ?? "热切换失败"
+                        vm.status = "热切换失败: \(err ?? "未知错误")"
+                    }
+                }
                 return
             }
+            // 兜底：外部自定义代理或切换出内置内核时，释放旧会话并等待 0.75s 重建
+            let rawCur = session.currentURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let restoreURL: String? = (rawCur.hasPrefix("http://") || rawCur.hasPrefix("https://")) ? rawCur : nil
+            let wasActive = (vm.activeSessionKey == email)
+            let wasSelected = (vm.selected == email)
+            pool.release(email, persist: true)
             vm.status = trimmed.isEmpty
-                ? "已清除代理（建议释放并重开以重置现有连接）"
-                : "已保存代理（新连接生效；建议释放重开以重置现有连接）"
+                ? "已清除代理，正在重建隔离会话..."
+                : "已保存代理，正在重建隔离会话以切换出口..."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
+                if wasSelected {
+                    vm.openInternal(initialURL: restoreURL)
+                } else if wasActive, let url = restoreURL {
+                    vm.openAccountURL(email: email, urlString: url, label: "代理切换")
+                } else {
+                    vm.status = trimmed.isEmpty ? "已清除代理，下次打开生效" : "已保存代理，下次打开生效"
+                }
+            }
         } else {
             vm.status = trimmed.isEmpty ? "已清除代理" : "已保存代理，打开该账号时生效"
         }
@@ -3692,11 +3889,22 @@ struct ContentView: View {
                 let firstLine = out.components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
                 DispatchQueue.main.async {
                     if ok {
-                        vm.status = "节点合并完成：\(firstLine)（请在 Clash Verge 刷新/启用 clash_all_nodes.yaml）"
+                        if sidecar.mode == .sidecar {
+                            vm.status = "节点合并完成：\(firstLine)，正在重启内置内核..."
+                            sidecar.restart { rOk, rErr in
+                                vm.status = rOk
+                                    ? "节点合并完成并已热重启内核：\(firstLine)"
+                                    : "节点已合并，但内核重启失败：\(rErr ?? "未知错误")"
+                                refreshLocalProxies()
+                            }
+                        } else {
+                            vm.status = "节点合并完成：\(firstLine)（切到「内置内核」即可直接启用）"
+                            refreshLocalProxies()
+                        }
                     } else {
                         vm.status = "节点合并失败：\(firstLine)"
+                        refreshLocalProxies()
                     }
-                    refreshLocalProxies()
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -4494,12 +4702,14 @@ struct SessionToolbarView: View {
                 Button("163 邮箱 (mail.163.com)") { jumpTo("https://mail.163.com/", label: "163 邮箱") }
                 Button("Gmail (mail.google.com)") { jumpTo("https://mail.google.com/", label: "Gmail") }
                 Button("Outlook (outlook.live.com)") { jumpTo("https://outlook.live.com/mail/", label: "Outlook") }
+                Divider()
+                Button("IP 检测 (ip.net.coffee)") { jumpTo("https://ip.net.coffee/ip/", label: "IP 检测") }
             } label: {
                 Image(systemName: "globe").softIconButton()
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("快速跳转站点（Muse / Gemini / Antigravity / 邮箱）")
+            .help("快速跳转站点（Muse / Gemini / Antigravity / 邮箱 / IP 检测）")
 
             if session.isBlank {
                 Button("转正式账号") { onPromote() }
@@ -5107,7 +5317,8 @@ private struct NewTabLandingView: View {
         ("Antigravity", "antigravity.google.com", "https://antigravity.google.com/", Color(red: 0.20, green: 0.56, blue: 0.48)),
         ("163 邮箱", "mail.163.com", "https://mail.163.com/", Color(red: 0.78, green: 0.22, blue: 0.22)),
         ("Gmail", "mail.google.com", "https://mail.google.com/", Color(red: 0.82, green: 0.30, blue: 0.25)),
-        ("Outlook", "outlook.live.com", "https://outlook.live.com/mail/", Color(red: 0.00, green: 0.47, blue: 0.83))
+        ("Outlook", "outlook.live.com", "https://outlook.live.com/mail/", Color(red: 0.00, green: 0.47, blue: 0.83)),
+        ("IP 检测", "ip.net.coffee", "https://ip.net.coffee/ip/", Color(red: 0.06, green: 0.56, blue: 0.50))
     ]
 
     var body: some View {
@@ -6298,8 +6509,15 @@ private struct CookieEditorSheet: View {
     }
 }
 
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        MihomoSidecarManager.shared.stop()
+    }
+}
+
 @main
 struct ShanghaoqiApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @ObservedObject private var shortcutState = BuiltInShortcutState.shared
 
     var body: some Scene {

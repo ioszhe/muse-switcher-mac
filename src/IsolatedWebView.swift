@@ -356,6 +356,682 @@ enum AccountProxyStore {
     }
 }
 
+// MARK: - 代理内核模式（本地 TUN / 内置 verge-mihomo sidecar）
+enum ProxyEngineMode: String, CaseIterable, Identifiable {
+    case system = "system"
+    case sidecar = "sidecar"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .system: return "本地 TUN"
+        case .sidecar: return "内置内核"
+        }
+    }
+}
+
+final class MihomoSidecarManager: ObservableObject {
+    static let shared = MihomoSidecarManager()
+    static let basePort = 27891
+    static let accountSlotBasePort = 28001
+    static let accountSlotCount = 64
+    static let maxPort = 28200
+    static let localTunProxyName = "LOCAL_TUN"
+
+    private static let modeKey = "proxy.engineMode"
+    private static let bypassTUNKey = "proxy.sidecarBypassTUN"
+    private var hasLocalTunProxy = false
+    private let slotLock = NSLock()
+
+    enum State: Equatable {
+        case stopped
+        case starting
+        case running(portCount: Int, interfaceName: String?)
+        case failed(String)
+
+        var isRunning: Bool {
+            if case .running = self { return true }
+            return false
+        }
+    }
+
+    @Published private(set) var mode: ProxyEngineMode
+    @Published private(set) var bypassTUN: Bool
+    @Published private(set) var state: State = .stopped
+    @Published private(set) var detectedInterface: String?
+    @Published private(set) var binaryPath: String?
+
+    private let queue = DispatchQueue(label: "muse.mihomo.sidecar", qos: .userInitiated)
+    private var process: Process?
+    private var intentionalStop = false
+
+    private var supportDir: URL {
+        AppPaths.dataDir.deletingLastPathComponent()
+    }
+    var workDir: URL {
+        supportDir.appendingPathComponent("mihomo_sidecar", isDirectory: true)
+    }
+    var configURL: URL {
+        workDir.appendingPathComponent("mihomo_sidecar.yaml")
+    }
+    var pidURL: URL {
+        workDir.appendingPathComponent("sidecar.pid")
+    }
+    var logURL: URL {
+        AppPaths.dataDir.appendingPathComponent("mihomo_sidecar.log")
+    }
+    var controlSocketPath: String {
+        "/tmp/muse_mihomo_\(getuid()).sock"
+    }
+    private var accountPortsURL: URL {
+        AppPaths.dataDir.appendingPathComponent("account_ports.json")
+    }
+
+    private init() {
+        let bin = Self.findMihomoBinary()
+        self.binaryPath = bin
+        self.detectedInterface = Self.detectPhysicalInterface()
+
+        if UserDefaults.standard.object(forKey: Self.bypassTUNKey) == nil {
+            UserDefaults.standard.set(true, forKey: Self.bypassTUNKey)
+        }
+        self.bypassTUN = UserDefaults.standard.bool(forKey: Self.bypassTUNKey)
+
+        if let saved = UserDefaults.standard.string(forKey: Self.modeKey),
+           let parsed = ProxyEngineMode(rawValue: saved) {
+            self.mode = parsed
+        } else {
+            let hasNodes = FileManager.default.fileExists(atPath: AccountProxyStore.mergedClashYAMLURL.path)
+            self.mode = (bin != nil && hasNodes) ? .sidecar : .system
+        }
+    }
+
+    static func isSidecarPortURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let comps = URLComponents(string: normalized),
+              let host = comps.host?.lowercased(),
+              let port = comps.port else { return false }
+        return (host == "127.0.0.1" || host == "localhost") && port >= basePort && port <= maxPort
+    }
+
+    static func findMihomoBinary() -> String? {
+        let candidates = [
+            "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo",
+            "/opt/homebrew/bin/mihomo",
+            "/usr/local/bin/mihomo"
+        ]
+        let fm = FileManager.default
+        for p in candidates where fm.isExecutableFile(atPath: p) {
+            return p
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/which")
+        proc.arguments = ["mihomo"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        if (try? proc.run()) != nil {
+            proc.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if proc.terminationStatus == 0, !out.isEmpty, fm.isExecutableFile(atPath: out) {
+                return out
+            }
+        }
+        return nil
+    }
+
+    static func detectPhysicalInterface() -> String? {
+        // 1. 优先读取默认路由网卡（Clash Verge TUN 通常只注入 0/1 与 128/1，不会覆盖 default）
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/sbin/route")
+        p.arguments = ["-n", "get", "default"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        if (try? p.run()) != nil {
+            p.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            for line in out.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("interface:") {
+                    let iface = t.replacingOccurrences(of: "interface:", with: "").trimmingCharacters(in: .whitespaces)
+                    if isPhysicalNICName(iface) {
+                        return iface
+                    }
+                }
+            }
+        }
+        // 2. 兜底：从 ifconfig 找有 IPv4 地址的 en* 接口
+        let ip = Process()
+        ip.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
+        let ipPipe = Pipe()
+        ip.standardOutput = ipPipe
+        ip.standardError = Pipe()
+        if (try? ip.run()) != nil {
+            ip.waitUntilExit()
+            let out = String(data: ipPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            var cur = ""
+            for line in out.components(separatedBy: .newlines) {
+                if !line.hasPrefix("\t") && !line.hasPrefix(" "), let colon = line.firstIndex(of: ":") {
+                    cur = String(line[..<colon])
+                } else if isPhysicalNICName(cur), line.contains("inet ") {
+                    return cur
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isPhysicalNICName(_ name: String) -> Bool {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty else { return false }
+        let excludedPrefixes = ["utun", "lo", "bridge", "awdl", "llw", "ipsec", "ppp", "tun", "tap", "gif", "stf", "anpi"]
+        return !excludedPrefixes.contains(where: { n.hasPrefix($0) })
+    }
+
+    private static func runSync(_ exe: String, _ args: [String]) -> (code: Int32, out: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (p.terminationStatus, out)
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+    }
+
+    private static func isPortOpen(_ port: Int) -> Bool {
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { return false }
+        defer { close(sock) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return res == 0
+    }
+
+    private func killStaleOwnedProcess() {
+        let fm = FileManager.default
+        guard let pidStr = try? String(contentsOf: pidURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let pid = Int32(pidStr), pid > 0 else { return }
+        let check = Self.runSync("/bin/ps", ["-p", "\(pid)", "-o", "command="])
+        if check.code == 0, check.out.contains("mihomo_sidecar.yaml") {
+            kill(pid, SIGTERM)
+            usleep(250_000)
+            if kill(pid, 0) == 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+        try? fm.removeItem(at: pidURL)
+    }
+
+    private static func detectClashLocalMixedPort() -> Int? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var candidates = [7897]
+        let paths = [
+            "\(home)/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml",
+            "\(home)/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/verge.yaml"
+        ]
+        for path in paths {
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            for raw in text.components(separatedBy: .newlines) {
+                let t = raw.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("mixed-port:") || t.hasPrefix("verge_mixed_port:") {
+                    if let idx = t.firstIndex(of: ":") {
+                        let s = t[t.index(after: idx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let p = Int(s), p > 0, p <= 65535, !candidates.contains(p) {
+                            candidates.insert(p, at: 0)
+                        }
+                    }
+                }
+            }
+        }
+        return candidates.first(where: { isPortOpen($0) })
+    }
+
+    func slotPort(for email: String) -> Int {
+        slotLock.lock()
+        defer { slotLock.unlock() }
+        var mapping: [String: Int] = [:]
+        if let data = try? Data(contentsOf: accountPortsURL),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Int] {
+            mapping = dict
+        }
+        if let existing = mapping[email],
+           existing >= Self.accountSlotBasePort,
+           existing < Self.accountSlotBasePort + Self.accountSlotCount {
+            return existing
+        }
+        let used = Set(mapping.values)
+        var picked = Self.accountSlotBasePort
+        for p in Self.accountSlotBasePort..<(Self.accountSlotBasePort + Self.accountSlotCount) {
+            if !used.contains(p) {
+                picked = p
+                break
+            }
+        }
+        mapping[email] = picked
+        if let data = try? JSONSerialization.data(withJSONObject: mapping, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: accountPortsURL, options: .atomic)
+        }
+        return picked
+    }
+
+    func resolveNodeName(for rawProxyURL: String) -> String? {
+        let trimmed = rawProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return hasLocalTunProxy ? Self.localTunProxyName : "DIRECT"
+        }
+        guard let data = try? Data(contentsOf: AccountProxyStore.mergedListenersJSONURL),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return nil
+        }
+        for item in arr {
+            if let u = item["url"] as? String,
+               u.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+               let name = item["name"] as? String, !name.isEmpty {
+                return name
+            }
+        }
+        return nil
+    }
+
+    private func curlUnix(_ method: String, path: String, jsonBody: Data? = nil) -> (status: Int, body: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        var args = [
+            "--silent", "--show-error", "--max-time", "3",
+            "--unix-socket", controlSocketPath,
+            "-X", method,
+            "-w", "\n%{http_code}"
+        ]
+        if let body = jsonBody, let bodyStr = String(data: body, encoding: .utf8) {
+            args += ["-H", "Content-Type: application/json", "-d", bodyStr]
+        }
+        args.append("http://localhost\(path)")
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let raw = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let lines = raw.components(separatedBy: .newlines)
+            let code = Int(lines.last?.trimmingCharacters(in: .whitespaces) ?? "") ?? 0
+            let body = lines.dropLast().joined(separator: "\n")
+            return (code, body)
+        } catch {
+            return (0, error.localizedDescription)
+        }
+    }
+
+    private func closeConnections(forSlotPort slotPort: Int) {
+        let res = curlUnix("GET", path: "/connections")
+        guard res.status == 200,
+              let data = res.body.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let conns = root["connections"] as? [[String: Any]] else { return }
+        let targetName = "muse-acct-\(slotPort)"
+        let targetPort = "\(slotPort)"
+        for c in conns {
+            guard let id = c["id"] as? String, !id.isEmpty,
+                  let meta = c["metadata"] as? [String: Any] else { continue }
+            let inName = meta["inboundName"] as? String ?? ""
+            let inPort = "\(meta["inboundPort"] ?? "")"
+            if inName == targetName || inPort == targetPort {
+                _ = curlUnix("DELETE", path: "/connections/\(id)")
+            }
+        }
+    }
+
+    @discardableResult
+    func selectNodeSync(slotPort: Int, nodeName: String, closeExisting: Bool = true) -> (Bool, String?) {
+        guard state.isRunning else { return (false, "内置内核未运行") }
+        let groupName = "muse-acct-\(slotPort)"
+        guard let body = try? JSONSerialization.data(withJSONObject: ["name": nodeName]) else {
+            return (false, "序列化节点参数失败")
+        }
+        let res = curlUnix("PUT", path: "/proxies/\(groupName)", jsonBody: body)
+        if res.status == 200 || res.status == 204 {
+            if closeExisting {
+                closeConnections(forSlotPort: slotPort)
+            }
+            return (true, nil)
+        }
+        return (false, "切换失败 (HTTP \(res.status)): \(res.body)")
+    }
+
+    func selectNodeAsync(slotPort: Int, nodeName: String, closeExisting: Bool = true, completion: ((Bool, String?) -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let out = self.selectNodeSync(slotPort: slotPort, nodeName: nodeName, closeExisting: closeExisting)
+            DispatchQueue.main.async {
+                completion?(out.0, out.1)
+            }
+        }
+    }
+
+    private func buildConfig(interfaceName: String?) -> Result<Int, NSError> {
+        let src = AccountProxyStore.mergedClashYAMLURL
+        guard FileManager.default.fileExists(atPath: src.path) else {
+            return .failure(NSError(domain: "MihomoSidecar", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到 clash_all_nodes.yaml，请先同步合并订阅节点"]))
+        }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: workDir.path)
+        let clashPort = Self.detectClashLocalMixedPort()
+        self.hasLocalTunProxy = (clashPort != nil)
+
+        let rubyScript = """
+        require "yaml"
+        src_path, out_path, base_port_str, iface, sock_path, slot_base_str, slot_count_str, clash_port_str = ARGV
+        base_port = base_port_str.to_i
+        slot_base = slot_base_str.to_i
+        slot_count = slot_count_str.to_i
+        clash_port = clash_port_str.to_i
+        src = YAML.load_file(src_path)
+        proxies = (src && src["proxies"]).is_a?(Array) ? src["proxies"].dup : []
+        abort("NO_PROXIES") if proxies.empty?
+        node_names = proxies.map { |p| p["name"] }
+        if clash_port > 0
+          proxies << { "name" => "LOCAL_TUN", "type" => "http", "server" => "127.0.0.1", "port" => clash_port }
+        end
+        default_choices = (clash_port > 0 ? ["LOCAL_TUN"] : ["DIRECT"]) + node_names + ["DIRECT"]
+        default_choices.uniq!
+
+        listeners = node_names.each_with_index.map do |nm, i|
+          {
+            "name" => "muse-sidecar-" + (i + 1).to_s,
+            "type" => "mixed",
+            "port" => base_port + i,
+            "listen" => "127.0.0.1",
+            "proxy" => nm
+          }
+        end
+        proxy_groups = []
+        slot_count.times do |i|
+          sp = slot_base + i
+          gn = "muse-acct-" + sp.to_s
+          proxy_groups << { "name" => gn, "type" => "select", "proxies" => default_choices }
+          listeners << { "name" => gn, "type" => "mixed", "port" => sp, "listen" => "127.0.0.1", "proxy" => gn }
+        end
+        cfg = {
+          "allow-lan" => false,
+          "mode" => "rule",
+          "log-level" => "warning",
+          "ipv6" => false,
+          "external-controller-unix" => sock_path,
+          "tun" => { "enable" => false },
+          "dns" => {
+            "enable" => true,
+            "ipv6" => false,
+            "enhanced-mode" => "normal",
+            "default-nameserver" => ["223.5.5.5", "119.29.29.29"],
+            "nameserver" => ["223.5.5.5", "119.29.29.29"],
+            "proxy-server-nameserver" => ["223.5.5.5", "119.29.29.29"]
+          },
+          "proxies" => proxies,
+          "proxy-groups" => proxy_groups,
+          "listeners" => listeners,
+          "rules" => ["MATCH,DIRECT"]
+        }
+        cfg["interface-name"] = iface if iface && !iface.empty?
+        File.write(out_path, cfg.to_yaml)
+        File.chmod(0600, out_path)
+        puts node_names.size
+        """
+        let res = Self.runSync("/usr/bin/ruby", [
+            "-ryaml", "-e", rubyScript,
+            src.path, configURL.path,
+            "\(Self.basePort)", interfaceName ?? "",
+            controlSocketPath,
+            "\(Self.accountSlotBasePort)", "\(Self.accountSlotCount)",
+            "\(clashPort ?? 0)"
+        ])
+        if res.code != 0 {
+            let msg = res.out.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(NSError(domain: "MihomoSidecar", code: 2, userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "生成内核配置失败" : msg]))
+        }
+        let count = Int(res.out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return .success(count)
+    }
+
+    func setMode(_ newMode: ProxyEngineMode, completion: ((Bool, String?) -> Void)? = nil) {
+        UserDefaults.standard.set(newMode.rawValue, forKey: Self.modeKey)
+        DispatchQueue.main.async {
+            self.mode = newMode
+        }
+        if newMode == .sidecar {
+            start(completion: completion)
+        } else {
+            stopAsync {
+                completion?(true, nil)
+            }
+        }
+    }
+
+    func setBypassTUN(_ enabled: Bool, completion: ((Bool, String?) -> Void)? = nil) {
+        UserDefaults.standard.set(enabled, forKey: Self.bypassTUNKey)
+        DispatchQueue.main.async {
+            self.bypassTUN = enabled
+        }
+        if mode == .sidecar {
+            restart(completion: completion)
+        } else {
+            completion?(true, nil)
+        }
+    }
+
+    func startIfEnabled(completion: ((Bool, String?) -> Void)? = nil) {
+        if mode == .sidecar {
+            start(completion: completion)
+        } else {
+            completion?(true, nil)
+        }
+    }
+
+    func restart(completion: ((Bool, String?) -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.stopOnQueue()
+            self?.startOnQueue(completion: completion)
+        }
+    }
+
+    func start(completion: ((Bool, String?) -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.startOnQueue(completion: completion)
+        }
+    }
+
+    func stopAsync(completion: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.stopOnQueue()
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+    }
+
+    /// 应用退出时调用（同步终止，避免残留后台进程）
+    func stop() {
+        intentionalStop = true
+        if let p = process, p.isRunning {
+            p.terminate()
+            let deadline = Date().addingTimeInterval(0.6)
+            while p.isRunning && Date() < deadline {
+                usleep(30_000)
+            }
+            if p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+            }
+            process = nil
+        }
+        killStaleOwnedProcess()
+        try? FileManager.default.removeItem(atPath: controlSocketPath)
+        if Thread.isMainThread {
+            state = .stopped
+        } else {
+            DispatchQueue.main.async { self.state = .stopped }
+        }
+    }
+
+    private func stopOnQueue() {
+        intentionalStop = true
+        if let p = process, p.isRunning {
+            p.terminate()
+            let deadline = Date().addingTimeInterval(0.8)
+            while p.isRunning && Date() < deadline {
+                usleep(30_000)
+            }
+            if p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+            }
+        }
+        process = nil
+        killStaleOwnedProcess()
+        try? FileManager.default.removeItem(atPath: controlSocketPath)
+        DispatchQueue.main.async {
+            self.state = .stopped
+        }
+    }
+
+    private func startOnQueue(completion: ((Bool, String?) -> Void)?) {
+        if let p = process, p.isRunning, state.isRunning {
+            DispatchQueue.main.async { completion?(true, nil) }
+            return
+        }
+        intentionalStop = false
+        DispatchQueue.main.async { self.state = .starting }
+
+        killStaleOwnedProcess()
+
+        guard let bin = Self.findMihomoBinary() else {
+            let msg = "未找到 verge-mihomo / mihomo 内核（请确认已安装 Clash Verge）"
+            DispatchQueue.main.async {
+                self.binaryPath = nil
+                self.state = .failed(msg)
+                completion?(false, msg)
+            }
+            return
+        }
+        let bypass = UserDefaults.standard.bool(forKey: Self.bypassTUNKey)
+        let detected = Self.detectPhysicalInterface()
+        let iface = bypass ? detected : nil
+        DispatchQueue.main.async {
+            self.binaryPath = bin
+            self.detectedInterface = detected
+        }
+
+        let portCount: Int
+        switch buildConfig(interfaceName: iface) {
+        case .success(let n):
+            portCount = n
+        case .failure(let err):
+            let msg = err.localizedDescription
+            DispatchQueue.main.async {
+                self.state = .failed(msg)
+                completion?(false, msg)
+            }
+            return
+        }
+
+        // 先用 -t 校验配置
+        let testRes = Self.runSync(bin, ["-t", "-d", workDir.path, "-f", configURL.path])
+        if testRes.code != 0 {
+            let tail = testRes.out.components(separatedBy: .newlines).suffix(3).joined(separator: " ")
+            let msg = "配置校验失败：\(tail)"
+            DispatchQueue.main.async {
+                self.state = .failed(msg)
+                completion?(false, msg)
+            }
+            return
+        }
+
+        // 截断日志并启动子进程
+        let fm = FileManager.default
+        try? fm.removeItem(atPath: controlSocketPath)
+        try? fm.createDirectory(at: AppPaths.dataDir, withIntermediateDirectories: true)
+        fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let logHandle = try? FileHandle(forWritingTo: logURL)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = ["-d", workDir.path, "-f", configURL.path]
+        proc.standardOutput = logHandle ?? Pipe()
+        proc.standardError = logHandle ?? Pipe()
+        proc.terminationHandler = { [weak self] terminated in
+            guard let self = self else { return }
+            try? logHandle?.close()
+            if self.process === terminated {
+                self.process = nil
+            }
+            try? FileManager.default.removeItem(at: self.pidURL)
+            if !self.intentionalStop {
+                let code = terminated.terminationStatus
+                DispatchQueue.main.async {
+                    self.state = .failed("内置内核已意外退出（code \(code)）")
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            self.process = proc
+            try? "\(proc.processIdentifier)".write(to: pidURL, atomically: true, encoding: .utf8)
+        } catch {
+            let msg = "启动内置内核失败：\(error.localizedDescription)"
+            DispatchQueue.main.async {
+                self.state = .failed(msg)
+                completion?(false, msg)
+            }
+            return
+        }
+
+        // 等待首个监听端口就绪（通常 < 100ms）
+        let deadline = Date().addingTimeInterval(2.5)
+        var ready = false
+        while Date() < deadline {
+            if !proc.isRunning { break }
+            if Self.isPortOpen(Self.basePort) {
+                ready = true
+                break
+            }
+            usleep(60_000)
+        }
+
+        if ready && proc.isRunning {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: controlSocketPath)
+            DispatchQueue.main.async {
+                self.state = .running(portCount: portCount, interfaceName: iface)
+                completion?(true, nil)
+            }
+        } else {
+            let msg = "内置内核端口 :\(Self.basePort) 未就绪，请查看日志"
+            stopOnQueue()
+            DispatchQueue.main.async {
+                self.state = .failed(msg)
+                completion?(false, msg)
+            }
+        }
+    }
+}
+
 // MARK: - 应用数据目录（遵循 macOS 规范：~/Library/Application Support/MuseSwitcher/data/，支持 MUSE_DATA_DIR 覆盖）
 enum AppPaths {
     private static var migrationDone = false
@@ -2184,6 +2860,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     private var museSidebarLoadingObs: NSKeyValueObservation?
     private var isRestoringTabs = false
     private(set) var appliedProxyRaw: String = ""
+    private(set) var sidecarSlotPort: Int? = nil
 
     @Published private(set) var tabs: [BrowserTab] = []
     @Published var activeTabID: UUID = UUID()
@@ -2569,12 +3246,25 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     @discardableResult
     func reloadProxyConfig() -> String? {
-        guard !isBlank else {
-            dataStore.proxyConfigurations = []
-            appliedProxyRaw = ""
-            return nil
-        }
         let raw = AccountProxyStore.proxyString(for: email)
+        let sidecar = MihomoSidecarManager.shared
+        if sidecar.mode == .sidecar,
+           sidecar.state.isRunning,
+           let targetNode = sidecar.resolveNodeName(for: raw) {
+            let slot = sidecar.slotPort(for: email)
+            let sw = sidecar.selectNodeSync(slotPort: slot, nodeName: targetNode, closeExisting: true)
+            if sw.0, let port = NWEndpoint.Port(rawValue: UInt16(slot)) {
+                let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: port)
+                dataStore.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)]
+                sidecarSlotPort = slot
+                appliedProxyRaw = raw
+                Self.log("\(email): bound sidecar slot :\(slot) -> \(targetNode)")
+                return nil
+            } else {
+                Self.log("\(email): sidecar slot switch failed: \(sw.1 ?? "unknown"), falling back")
+            }
+        }
+        sidecarSlotPort = nil
         let parsed = AccountProxyStore.buildProxyConfiguration(from: raw)
         if let err = parsed.error {
             Self.log("\(email): invalid proxy config '\(raw)': \(err)")
@@ -3308,8 +3998,10 @@ final class BrowserPool: ObservableObject {
               onError: @escaping (String) -> Void,
               onStatus: ((String) -> Void)? = nil,
               onGoogleUsageExtracted: (([String: Any]) -> Void)? = nil) {
+        if let old = sessions.removeValue(forKey: email) {
+            old.stop()
+        }
         let s = BrowserSession(email: email, cookiePath: cookiePath, site: site, defaultURL: defaultURL)
-        sessions[email]?.stop()
         s.onLoginChecked = onDone
         s.onError = onError
         s.onStatus = onStatus
